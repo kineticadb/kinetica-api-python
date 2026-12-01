@@ -263,7 +263,9 @@ class DataFrameUtils:
         if(df.empty):
             raise GPUdbException(f"Dataframe cannot be empty.")
 
-        has_table_resp = db.has_table(table_name)
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            has_table_resp = db.has_table(table_name)
         GPUdb._check_error(has_table_resp)
         if (not create_table and not has_table_resp["table_exists"]):
             raise GPUdbException(f"{table_name}) Table does not exist and create_table=false")

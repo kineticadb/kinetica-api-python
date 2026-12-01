@@ -25,11 +25,13 @@ try:                   # Installed
     from gpudb.gpudb import GPUdbException, GPUdbConnectionException, GPUdbExitException, GPUdbFailoverDisabledException, GPUdbHAUnavailableException, GPUdbUnauthorizedAccessException
     from gpudb.protocol import Record
     from gpudb import gpudb_address_resolution as _address_resolution
+    from gpudb import gpudb_retry_rules as _retry_rules
 except:                # Local
     from gpudb       import GPUdb, GPUdbRecord, GPUdbRecordType, GPUdbRecordColumn, GPUdbColumnProperty, RecordType, _Util, AttrDict, _DEFAULT_COLUMN_VALUES_VERSION, _ObjectLogger
     from gpudb       import GPUdbException, GPUdbConnectionException, GPUdbExitException, GPUdbFailoverDisabledException, GPUdbHAUnavailableException, GPUdbUnauthorizedAccessException
     from protocol import Record
     import gpudb_address_resolution as _address_resolution
+    import gpudb_retry_rules as _retry_rules
 
 try:
     from gpudb.packages.avro import schema, datafile, io
@@ -189,9 +191,6 @@ class C:
     # GPUdb /system/properties response dict keys
     _sys_properties    = "property_map"
     _multihead_enabled = "conf.enable_worker_http_servers"
-    _worker_URLs       = "conf.worker_http_server_urls"
-    _worker_IPs        = "conf.worker_http_server_ips"
-    _worker_ports      = "conf.worker_http_server_ports"
 
     # Various string values
     _FALSE = "FALSE"
@@ -279,6 +278,58 @@ def _insert_errors_and_warnings( info, records, url ):
     errors.sort( key = lambda error: error[0] )
     return [ error for (_, error) in errors ], warnings
 # end _insert_errors_and_warnings
+
+
+def _possibly_stored( errors, warnings, records, url, uncertain_failure ):
+    """Re-reads the primary key collisions a batch's response reports, for a
+    batch that was sent again after a failure that left the first copy's
+    outcome unknown.  The first copy may have stored those records, so they
+    are reported as possibly already stored, not as rejected:  each record the
+    response names, or the batch as a whole where it names none.
+
+    Parameters:
+        errors (list of InsertionException)
+            The record errors of the response.
+
+        warnings (list of InsertionException)
+            The warnings of the response.
+
+        records (list)
+            The records of the batch.
+
+        url (str)
+            The URL the batch was sent to.
+
+        uncertain_failure (str)
+            The failure the batch was sent again after; None if it was not
+            sent again so, and nothing is then changed.
+
+    Returns:
+        The errors and the warnings, as two lists, with the collisions taken
+        out of both and reported among the warnings.
+    """
+    if uncertain_failure is None:
+        return errors, warnings
+
+    note = ( "may already have been stored by an earlier copy of the batch, "
+             "which was re-sent after: {}".format( uncertain_failure ) )
+
+    possibly_stored = [ InsertionException( "{}; the record {}".format( error.message, note ),
+                                            error.records, url = url )
+                        for error in errors
+                        if _retry_rules.is_primary_key_collision( error.message ) ]
+    errors = [ error for error in errors
+               if not _retry_rules.is_primary_key_collision( error.message ) ]
+
+    if any( _retry_rules.is_primary_key_collision( warning.message ) for warning in warnings ):
+        warnings = [ warning for warning in warnings
+                     if not _retry_rules.is_primary_key_collision( warning.message ) ]
+        possibly_stored.append( InsertionException(
+                "Records the server reported as already existing {}".format( note ),
+                list( records ), url = url ) )
+
+    return errors, warnings + possibly_stored
+# end _possibly_stored
 
 
 def _is_connection_failure( ex ):
@@ -423,10 +474,9 @@ class GPUdbWorkerList:
         if not isinstance( other, GPUdbWorkerList ):
             return False
 
-        if ( set(self.worker_urls) != set(other.worker_urls) ):
-            return False
-
-        return True
+        # In order:  the list is indexed by rank, so the same addresses in
+        # other slots are another list
+        return ( list( self.worker_urls ) == list( other.worker_urls ) )
     # end __eq__
 
 
@@ -2294,7 +2344,7 @@ class GPUdbIngestor:
     # The default number of times insertions will be re-attempted
     # How many times a batch is resent to the same cluster after a connection
     # failure before failing over
-    __DEFAULT_INSERTION_RETRY_COUNT = 3
+    __DEFAULT_INSERTION_RETRY_COUNT = 7
 
 
     def __init__( self,
@@ -2370,7 +2420,7 @@ class GPUdbIngestor:
             json_options (dict)
                 Optional parameter.  How JSON records are taken: 'validate'
                 (bool, default False) checks that each record is valid JSON as
-                it is queued.
+                it is queued.  See :attr:`json_options`.
 
             check_permissions (bool)
                 Optional parameter.  Whether to check, before anything else,
@@ -2416,13 +2466,8 @@ class GPUdbIngestor:
             raise GPUdbException( "Parameter 'is_table_replicated' must be of type "
                                   "a boolean value, or None; given %s"
                                   % str( type( is_table_replicated ) ) )
-        # Validate input parameter 'json_options'
-        if ( (not isinstance( json_options, (dict, type(None)) ))
-             or (json_options and (set( json_options ) - { "validate" }))
-             or (json_options and (not isinstance( json_options.get( "validate", False ), bool ))) ):
-            raise GPUdbException( "Parameter 'json_options' must be a dict with "
-                                  "'validate' (a boolean), or None; given %s"
-                                  % str( json_options ) )
+        # Validate input parameter 'json_options'; None takes the defaults
+        self.__json_options = GPUdbIngestor.__checked_json_options( json_options or {} )
         if not isinstance( check_permissions, bool ):
             raise GPUdbException( "Parameter 'check_permissions' must be a boolean "
                                   "value; given %s" % str( type( check_permissions ) ) )
@@ -2443,7 +2488,6 @@ class GPUdbIngestor:
         self.batch_size           = batch_size
         # Take a copy; the option added below must not leak back to the caller
         self.options              = dict( options ) if options else {}
-        self.json_options         = dict( { "validate": False }, **(json_options or {}) )
         self.worker_list          = workers
 
         # The user must be able to insert (and update, to upsert) into the
@@ -2550,10 +2594,15 @@ class GPUdbIngestor:
         # A caller-supplied list built with use_head_node_only is a deliberate
         # request for head-node routing, and is honored as one.  It is not
         # implied by is_multihead_enabled, which reports the SERVER's flag.
-        self.use_head_node = ( (not self.is_multihead_enabled)
-                               or self.worker_list.use_head_node_only
-                               or self.is_table_replicated
-                               or self.gpudb.disable_auto_discovery )
+        self._head_node_requested = ( self.worker_list.use_head_node_only
+                                      or self.is_table_replicated
+                                      or self.gpudb.disable_auto_discovery )
+        # What was asked for, kept apart from what was found:  the request
+        # holds for this object's life, while whether multi-head is usable is
+        # a fact about the cluster the connection is on, found again at each
+        # rebuild of the worker list
+        self.use_head_node = ( self._head_node_requested
+                               or (not self.is_multihead_enabled) )
 
         # A multi-head worker list holds the worker ranks *only* -- rank 0 is
         # deliberately skipped while the list is built -- so its index 0 is
@@ -2655,11 +2704,16 @@ class GPUdbIngestor:
     @staticmethod
     def __is_replicated( gpudb, table_name ):
         """Whether the table is replicated; raises a GPUdbException if the
-        table cannot be shown.
+        table cannot be shown.  A request that fails is raised as it is; a
+        reply that rejects the request is raised with the server's message,
+        which says whether the table is missing, the user may not see it, or
+        something else.
         """
-        response = gpudb.show_table( table_name, options = {} )
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            response = gpudb.show_table( table_name, options = {} )
         if not response.is_ok():
-            raise GPUdbException( "Table '{}' does not exist: {}"
+            raise GPUdbException( "Table '{}' cannot be ingested into: {}"
                                   "".format( table_name, response.get_error_msg() ) )
         return bool( response[ C._table_descriptions ] ) and \
                (C._replicated in response[ C._table_descriptions ][0])
@@ -2747,7 +2801,9 @@ class GPUdbIngestor:
         shard_mapping_changed = False
         try:
             # Get the sharding assignment ranks
-            shard_info = self.gpudb.admin_show_shards()
+            # The client's own read:  sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                shard_info = self.gpudb.admin_show_shards()
 
             if not shard_info.is_ok():
                 raise GPUdbException( shard_info.get_error_msg() )
@@ -2849,7 +2905,7 @@ class GPUdbIngestor:
         # the snapshot recorded below cannot come from different probes.
         snapshot = self.gpudb._acquire_multihead_snapshot( topology_may_have_moved )
         new_worker_list = GPUdbWorkerList._from_snapshot( self.gpudb, snapshot,
-                                                          use_head_node_only = self.use_head_node )
+                                                          use_head_node_only = self._head_node_requested )
         self.__log_debug( "Current worker list: {}".format( str(self.worker_list) ) )
         self.__log_debug( "New worker list:     {}".format( str(new_worker_list) ) )
         if (new_worker_list == self.worker_list):
@@ -2886,8 +2942,15 @@ class GPUdbIngestor:
         # Get the number of workers
         self.num_ranks = len( new_workers )
 
-        # Save the new queue for future use
+        # Save the new queue for future use, and with it whether the head
+        # node is the one to use:  a list that is the head node alone, because
+        # multi-head is not usable on this cluster, is indexed by 0 and not by
+        # the shard mapping; and one that holds the worker ranks again is
+        # routed by the mapping again
         old_worker_queues  = self.worker_queues
+        self.is_multihead_enabled = self.worker_list.is_multihead_enabled()
+        self.use_head_node = ( self._head_node_requested
+                               or (not self.is_multihead_enabled) )
         self.worker_queues = new_worker_queues
 
         # Recompute which slots hold a live worker.  This has to happen from
@@ -3040,19 +3103,75 @@ class GPUdbIngestor:
     # end get_gpudb
 
 
+    @staticmethod
+    def __checked_json_options( json_options ):
+        """The JSON options over their defaults, validated: a dict with
+        'validate' (a boolean)."""
+        if ( (not isinstance( json_options, dict ))
+             or (set( json_options ) - { "validate" })
+             or (not isinstance( json_options.get( "validate", False ), bool )) ):
+            raise GPUdbException( "Parameter 'json_options' must be a dict with "
+                                  "'validate' (a boolean), or None; given %s"
+                                  % str( json_options ) )
+        return dict( { "validate": False }, **json_options )
+    # end __checked_json_options
+
+
+    @property
+    def json_options( self ):
+        """How JSON records are taken, as a dict: 'validate' (bool, default
+        False) checks that each record is valid JSON as it is queued.
+
+        A copy; set the property to change them.  The options in force when a
+        record is queued apply to it, so a change applies to the records
+        queued after it, whichever batch they land in.  An ingestor of JSON
+        records refuses None; give a dict, ``{}`` for the defaults.
+        """
+        return dict( self.__json_options )
+    # end json_options
+
+
+    @json_options.setter
+    def json_options( self, value ):
+        if value is None:
+            if self.json_ingestion:
+                raise GPUdbException( "Property 'json_options' cannot be None on an "
+                                      "ingestor of JSON records; give a dict, {} for "
+                                      "the defaults" )
+            value = {}
+        self.__json_options = GPUdbIngestor.__checked_json_options( value )
+    # end json_options setter
+
+
     @property
     def retry_count( self ):
-        """Return the number of times a batch is resent to the same cluster
-        after a connection failure, before failing over to another cluster in
-        the HA ring (or, with none, failing).  Default 3.  A batch
-        the server refuses is not resent."""
+        """Return the number of times a batch is sent again to the same
+        server, where a re-send is allowed, before failing over to another
+        cluster in the HA ring (or, with none, failing).  Default 7.
+
+        This is the batch's whole budget:  it is used in place of the
+        connection's :attr:`GPUdb.Options.max_retries`, not on top of it.
+
+        A batch is sent again when the server cannot have acted on the first
+        copy:  the connection could not be made, or was lost before the batch
+        was written in full; the server was too busy to take it (HTTP 502,
+        503 or 504); or a rank refused it while not yet ready, when each
+        re-send waits first (1, 2, 4, then 8 seconds).  A batch whose outcome
+        is unknown -- written in full, with no complete reply, or a rank
+        failed while handling it -- is sent again only into a table with a
+        primary key, where the server skips the records the first copy
+        stored; :meth:`get_warnings` then reports the collisions the second
+        copy met as records that may already have been stored.  Into a table
+        without one, a second copy could store the records twice, so the
+        batch is failed over instead.  A batch the server refuses is not
+        sent again."""
         return self.__retry_count
     # end retry_count
 
     @retry_count.setter
     def retry_count( self, value ):
-        """Sets the number of times a batch is resent to the same cluster after
-        a connection failure, before failing over.  Must be zero or more."""
+        """Sets the number of times a batch is sent again to the same server
+        before failing over; see the getter.  Must be zero or more."""
         try:
             value = int( value )
         except:
@@ -3130,12 +3249,18 @@ class GPUdbIngestor:
     # end get_warnings
 
 
-    def __gather_errors( self, info, queue, url ):
+    def __gather_errors( self, info, queue, url, uncertain_failure = None ):
         """Keep the record errors and warnings of a batch's response for
         :meth:`get_errors` and :meth:`get_warnings`; and stop the ingest at
         the first error if the insert options say so.
+
+        For a batch that was sent again after a failure that left the first
+        copy's outcome unknown (`uncertain_failure`), a primary key collision
+        is kept as a warning that the record may already have been stored,
+        and not as an error.
         """
         errors, warnings = _insert_errors_and_warnings( info, queue, url )
+        errors, warnings = _possibly_stored( errors, warnings, queue, url, uncertain_failure )
         if not (errors or warnings):
             return
 
@@ -3270,7 +3395,7 @@ class GPUdbIngestor:
                                       "record (a string); given %s" % str( type( record ) ) )
             if record.lstrip().startswith( "[" ):
                 raise GPUdbException("Input parameter 'record' cannot be a JSON array, must be a single JSON record")
-            if self.json_options[ "validate" ] and (not GPUdb.valid_json( record )):
+            if self.__json_options[ "validate" ] and (not GPUdb.valid_json( record )):
                 raise GPUdbException( "Input parameter 'record' is not a valid JSON record" )
             record_is_json = True
 
@@ -3348,6 +3473,7 @@ class GPUdbIngestor:
                     # still inside it.  With the flag already set, those records
                     # take the head-node branch above; set it afterwards and they
                     # would recurse straight back into this one.
+                    self._head_node_requested = True
                     self.use_head_node = True
                     self.__reconstruct_worker_queues_and_requeue_records()
                     # Post-condition, asserted rather than assumed.  The rebuild
@@ -3644,10 +3770,12 @@ class GPUdbIngestor:
 
 
     def __insert_records_to_url( self, url = None, data = None,
-                                 encoding = None, options = None ) -> Union[str, AttrDict]:
+                                 encoding = None, options = None,
+                                 retries = None ) -> Union[str, AttrDict]:
         """Makes an /insert/records call to the given URL using the internally
         stored :class:`GPUdb` object.  The returns value is the same as
-        :meth:`GPUdb.insert_records`.
+        :meth:`GPUdb.insert_records`.  `retries` is the batch's budget of
+        re-sends to that URL, spent by the connection.
         """
         if options is None:
             options = {}
@@ -3689,17 +3817,20 @@ class GPUdbIngestor:
                 response = self.gpudb._GPUdb__submit_request( '/insert/records', obj,
                                                               url = url,
                                                               convert_to_attr_dict = True,
-                                                              get_req_cext = True )
+                                                              get_req_cext = True,
+                                                              retries = retries )
             else:
                 response = self.gpudb._GPUdb__submit_request( '/insert/records', obj,
                                                               url = url,
-                                                              convert_to_attr_dict = True )
+                                                              convert_to_attr_dict = True,
+                                                              retries = retries )
         else:
             # To the rank the records were queued for; they used to go to the
             # head node, whatever the queue
             endpoint = "/insert/records/json?" + urlencode(
                     dict( self.gpudb._GPUdb__sanitize_dicts( options ), table_name = self.table_name ) )
-            response = self.gpudb._GPUdb__submit_request_json( endpoint, data, url = url )
+            response = self.gpudb._GPUdb__submit_request_json( endpoint, data, url = url,
+                                                               retries = retries )
 
         return response
     # end __insert_records_to_url
@@ -3768,7 +3899,6 @@ class GPUdbIngestor:
             raise GPUdbException( "Input parameter 'record_encoding' must be "
                                   "one of ['json', 'binary']; given '%s'" % record_encoding )
 
-        retries = self.__retry_count
         try:
             if not self.json_ingestion:
                 # Encode the data, if necessary
@@ -3799,6 +3929,15 @@ class GPUdbIngestor:
                 curr_url = self.__curr_head_node_url
                 current_count_cluster_switches = self.num_cluster_switches
 
+                # The batch's budget of re-sends to this server:  the
+                # ingestor's own count, and that alone.  The connection makes
+                # the re-sends, and makes one after a failure that leaves the
+                # first copy's outcome unknown only where a second copy is
+                # harmless:  for a table with a primary key, in which the
+                # server skips the records the first copy stored.
+                retries = _retry_rules.RequestRetries( self.__retry_count,
+                                                       repeatable = self.has_primary_key )
+
                 try:
                     self.__log_debug( "Sending {} records to {}"
                                       "".format( len(queue), worker_url ) )
@@ -3812,7 +3951,8 @@ class GPUdbIngestor:
                     insert_rsp =  self.__insert_records_to_url( url = url,
                                                                 data = encoded_data,
                                                                 encoding = record_encoding,
-                                                                options = self.options )
+                                                                options = self.options,
+                                                                retries = retries )
 
                     # Throw an error if there was any problem (the exception
                     # blocks will handle retrying)
@@ -3826,7 +3966,8 @@ class GPUdbIngestor:
                         self.count_updated  += insert_rsp[ C._count_updated  ]
 
                         # Keep this batch's record errors and warnings
-                        self.__gather_errors( insert_rsp.info, queue, worker_url )
+                        self.__gather_errors( insert_rsp.info, queue, worker_url,
+                                              retries.uncertain_failure )
 
                         # Check if shard re-balancing is under way at the server; if so,
                         # we need to update the shard mapping
@@ -3847,7 +3988,8 @@ class GPUdbIngestor:
                         if resp['status'].upper() == 'OK':
                             self.count_inserted += resp['data'][C._count_inserted]
                             self.count_updated += resp['data'][C._count_updated]
-                            self.__gather_errors( resp['data'].get( C._info ), queue, worker_url )
+                            self.__gather_errors( resp['data'].get( C._info ), queue, worker_url,
+                                                  retries.uncertain_failure )
 
                         return insert_rsp  # str
                         # break
@@ -3876,23 +4018,18 @@ class GPUdbIngestor:
                         raise InsertionException( ex_str, queue, url = worker_url )
                     # end if
 
-                    # A connection failure: retry on the same cluster first,
-                    # so that a brief network problem does not
-                    # fail the ingest, or fail it over
-                    if retries > 0:
-                        retries -= 1
-                        self.__log_debug( "Connection failure ({}); retrying on the same "
-                                          "cluster, {} retries left".format( ex_str, retries ) )
-                        continue
-                    # end if
-
-                    # Out of retries; fail over, if there is anywhere to go
+                    # A connection failure.  The connection has already sent
+                    # the batch again to this server as often as the retry
+                    # rules and the batch's budget allow, so that a brief
+                    # network problem does not fail the ingest, or fail it
+                    # over; there is no second round of re-sends here.  Fail
+                    # over, if there is anywhere to go.
                     if self.gpudb.ha_ring_size <= 1:
                         raise InsertionException( "Insertion failed; ran out of retries: {}"
                                                   "".format( ex_str ), queue, url = worker_url )
 
-                    self.__log_debug( "Connection failure ({}); out of retries, so failing "
-                                      "over".format( ex_str ) )
+                    self.__log_debug( "Connection failure ({}) after {} re-send(s), so failing "
+                                      "over".format( ex_str, retries.resends ) )
                     try:
                         self.__force_failover( curr_url, current_count_cluster_switches )
                     except GPUdbException as ex2:
@@ -3902,7 +4039,7 @@ class GPUdbIngestor:
                     # end try
 
                     # Route the records to the new cluster's workers, where
-                    # they get a fresh set of retries
+                    # they get a fresh budget
                     self.__update_worker_queues( current_count_cluster_switches )
                     return self.__reroute( queue, record_encoding, is_data_encoded, forced_flush )
                 # end inner try
@@ -4020,6 +4157,11 @@ class RecordRetriever:
         # in order to decide later if it's time to update the worker queues
         self.num_cluster_switches = self.gpudb.get_num_cluster_switches()
 
+        # Mixed into the choice of rank for a one-call read on a replicated
+        # table, so that one expression is spread over the ranks by retriever
+        # while this retriever's calls with it stay on one rank
+        self.__rank_salt = random.getrandbits( 32 )
+
         # Create the shard key builder
         self.shard_key_builder = _RecordKeyBuilder( self.record_type )
 
@@ -4057,9 +4199,12 @@ class RecordRetriever:
         # A caller-supplied list built with use_head_node_only is a deliberate
         # request for head-node routing, and is honored as one.  It is not
         # implied by is_multihead_enabled, which reports the SERVER's flag.
-        self.use_head_node = ( (not self.is_multihead_enabled)
-                               or self.worker_list.use_head_node_only
-                               or self.gpudb.disable_auto_discovery )
+        self._head_node_requested = ( self.worker_list.use_head_node_only
+                                      or self.gpudb.disable_auto_discovery )
+        # What was asked for, kept apart from what was found; see the
+        # matching note in GPUdbIngestor
+        self.use_head_node = ( self._head_node_requested
+                               or (not self.is_multihead_enabled) )
 
         # A multi-head worker list holds the worker ranks *only* -- rank 0 is
         # deliberately skipped while the list is built -- so its index 0 is
@@ -4118,7 +4263,9 @@ class RecordRetriever:
         shown (it may not exist yet).
         """
         try:
-            response = gpudb.show_table( table_name, options = {} )
+            # The client's own read:  sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                response = gpudb.show_table( table_name, options = {} )
             return ( response.is_ok()
                      and bool( response[ C._table_descriptions ] )
                      and (C._replicated in response[ C._table_descriptions ][0]) )
@@ -4280,7 +4427,9 @@ class RecordRetriever:
         shard_mapping_changed = False
         try:
             # Get the sharding assignment ranks
-            shard_info = self.gpudb.admin_show_shards()
+            # The client's own read:  sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                shard_info = self.gpudb.admin_show_shards()
 
             if not shard_info.is_ok():
                 raise GPUdbException( shard_info.get_error_msg() )
@@ -4375,7 +4524,7 @@ class RecordRetriever:
         # GPUdbIngestor.__reconstruct_worker_queues_and_requeue_records()
         snapshot = self.gpudb._acquire_multihead_snapshot( topology_may_have_moved )
         new_worker_list = GPUdbWorkerList._from_snapshot( self.gpudb, snapshot,
-                                                          use_head_node_only = self.use_head_node )
+                                                          use_head_node_only = self._head_node_requested )
         self.__log_debug( "Current worker list: {}".format( self.worker_list ) )
         self.__log_debug( "New worker list:     {}".format( new_worker_list ) )
         if (new_worker_list == self.worker_list):
@@ -4407,7 +4556,12 @@ class RecordRetriever:
         # Get the number of workers
         self.num_ranks = len( new_workers )
 
-        # Save the new queue for future use
+        # Save the new queue for future use, and with it whether the head
+        # node is the one to use; see the matching note in
+        # GPUdbIngestor.__reconstruct_worker_queues_and_requeue_records()
+        self.is_multihead_enabled = self.worker_list.is_multihead_enabled()
+        self.use_head_node = ( self._head_node_requested
+                               or (not self.is_multihead_enabled) )
         self.worker_queues = new_worker_queues
 
         self.__log_debug( "Worker list was updated, returning true" )
@@ -4502,8 +4656,229 @@ class RecordRetriever:
     # end get_columns_by_key
 
 
-    def __lookup( self, endpoint, key_values, expression, options, offset, columns = None ):
-        """A lookup of either kind; see :meth:`get_records_by_key`."""
+    def lookup( self, key_values = None, expression = "", page_size = 0, options = None ):
+        """Makes a lookup whose records are read a page at a time; see
+        :class:`RecordRetriever.Lookup`.  The lookup is made here and sent
+        when it is read.
+
+        Parameters:
+            key_values (list or dict or None)
+                The key values to look up, as :meth:`get_records_by_key`
+                takes them; None or empty for none.
+            expression (str)
+                A filter expression applied to the records the key values
+                select, or to the whole table; empty for none.
+            page_size (int)
+                How many records to read from the server at a time; 0, the
+                default, for the server's own page size.
+            options (dict of str to str or None)
+                Any ``/get/records`` options for this lookup, layered over the
+                retriever's :attr:`options`.
+
+        Returns:
+            The :class:`RecordRetriever.Lookup`, to iterate over once.
+        """
+        return RecordRetriever.Lookup( self, key_values, expression, page_size, options )
+    # end lookup
+
+
+    class Lookup:
+        """The records one lookup returns, read a page at a time in a single
+        pass: iterate over it once, and it fetches each page from the server
+        as the one before it is used up.
+
+        On a replicated table every page is taken from one worker rank, drawn
+        at random when the first page is read: each rank holds the whole
+        table in an order of its own, so a page from another rank could
+        repeat or skip records.  A lookup made with
+        :meth:`RecordRetriever.get_records_by_key` and an offset has no such
+        identity -- one call cannot know whether the next is its next page --
+        so those send every call with one expression to one rank per
+        retriever; a lookup made here is spread over the ranks lookup by
+        lookup.  A sorted lookup, and one with neither key values nor an
+        expression, come from the head node.  Should the routing be rebuilt
+        during the pass -- the rank leaving the cluster, a fail-over, a change
+        of shard mapping -- the pass fails rather than go on from another
+        rank.
+
+        :meth:`size` is the number of records the lookup matches, known once
+        its first page has been read; asking for it reads that page.
+        """
+
+        def __init__( self, retriever, key_values, expression, page_size, options ):
+            if isinstance( page_size, bool ) or (not isinstance( page_size, int )) or (page_size < 0):
+                raise GPUdbException( "Parameter 'page_size' must be a non-negative "
+                                      "integer; given %s" % str( page_size ) )
+            if not isinstance( options, (dict, type(None)) ):
+                raise GPUdbException( "Parameter 'options' must be a dict, or None; "
+                                      "given %s" % str( type( options ) ) )
+            self.__retriever  = retriever
+            self.__key_values = key_values
+            self.__expression = expression
+            self.__page_size  = page_size if (page_size > 0) else retriever.gpudb.END_OF_SET
+            self.__options    = options
+
+            # Drawn with the first page, not here: a routing refresh between
+            # making the lookup and reading it -- another lookup of this
+            # retriever noticing a change -- must not fail a lookup that has
+            # read nothing yet
+            self.__worker   = None
+            self.__routing  = None
+
+            self.__page     = []
+            self.__position = 0
+            self.__offset   = 0
+            self.__started  = False
+            self.__more     = True
+            self.__total    = -1
+            self.__iterated = False
+        # end __init__
+
+
+        @property
+        def worker_url( self ):
+            """The worker rank every page of this lookup comes from, as a
+            :class:`gpudb.GPUdb.URL`; None before the first page is read, and
+            where the pages are routed by the key or come from the head node.
+            """
+            return self.__worker
+        # end worker_url
+
+
+        def size( self ):
+            """How many records the lookup matches in all; reads the first
+            page if none has been read.  A method rather than ``len()``, so
+            that testing the lookup's truth does not send a request.
+
+            Raises:
+                GPUdbException: if the page cannot be read.
+            """
+            if not self.__started:
+                self.__read_page()
+            return self.__total
+        # end size
+
+
+        def __draw_worker( self ):
+            """Draws the rank the pages come from, once, where a replicated
+            table is looked up through the workers; a sharded table's rank is
+            the key's, and a sorted lookup's, or one with neither keys nor
+            expression, is the head node's.
+            """
+            retriever = self.__retriever
+            self.__routing = retriever._routing_identity()
+            sort_by = dict( retriever.options, **(self.__options or {}) ).get( "sort_by" )
+            replicated_worker_lookup = ( (not retriever.use_head_node)
+                                         and retriever.is_table_replicated
+                                         and (bool( self.__key_values ) or bool( self.__expression ))
+                                         and (not sort_by) )
+            if replicated_worker_lookup:
+                self.__worker = retriever._random_live_worker_url()
+        # end __draw_worker
+
+
+        def __read_page( self ):
+            retriever = self.__retriever
+            if not self.__started:
+                self.__draw_worker()
+            # A rank drawn for this lookup is only right against the routing
+            # state it was drawn from
+            elif (self.__worker is not None) and (not retriever._routing_is( self.__routing )):
+                raise GPUdbException( "The lookup cannot go on from rank {}: the cluster "
+                                      "or shard mapping changed during it"
+                                      "".format( self.__worker ) )
+            response = retriever._lookup_page( self.__key_values, self.__expression, self.__options,
+                                               self.__offset, self.__page_size, self.__worker )
+            self.__started  = True
+            self.__page     = response[ "data" ]
+            self.__position = 0
+            self.__offset  += len( self.__page )
+            self.__total    = response[ "total_number_of_records" ]
+            has_more        = bool( response[ "has_more_records" ] )
+            # Read on while the count says records remain, whatever the
+            # reply's own flag says: a worker rank's reply can report no more
+            # records while its count says otherwise
+            self.__more = bool( self.__page ) and (has_more or (self.__offset < self.__total))
+            retriever._log_lookup_page( len( self.__page ), self.__offset - len( self.__page ),
+                                        has_more, self.__total, self.__worker )
+        # end __read_page
+
+
+        def __iter__( self ):
+            if self.__iterated:
+                raise GPUdbException( "A lookup is read once; make another for a second pass" )
+            self.__iterated = True
+            while True:
+                if self.__position < len( self.__page ):
+                    record = self.__page[ self.__position ]
+                    self.__position += 1
+                    yield record
+                    continue
+                if self.__started and (not self.__more):
+                    return
+                self.__read_page()
+                if not self.__page:
+                    return
+        # end __iter__
+    # end class Lookup
+
+
+    def _lookup_page( self, key_values, expression, options, offset, limit, pinned_url ):
+        """One page of a :class:`Lookup`: what :meth:`get_records_by_key`
+        does, with the page's size and, for a lookup read page by page from a
+        replicated table, the worker rank its pages come from.
+        """
+        return self.__lookup( "/get/records", key_values, expression, options, offset,
+                              limit = limit, pinned_url = pinned_url )
+    # end _lookup_page
+
+
+    def _routing_identity( self ):
+        """What a :class:`Lookup` is routed against: the worker queues as
+        built, and the shard version.  A rebuild of either replaces the
+        identity, which is how a lookup drawn for one rank notices that the
+        routing moved under it.
+        """
+        return ( self.worker_queues, self._shard_version )
+    # end _routing_identity
+
+
+    def _routing_is( self, identity ):
+        """Whether the routing is still the one :meth:`_routing_identity`
+        described."""
+        return ( (self.worker_queues is identity[0])
+                 and (self._shard_version == identity[1]) )
+    # end _routing_is
+
+
+    def _random_live_worker_url( self ):
+        """A live worker rank drawn at random from the routing state, as a
+        :class:`gpudb.GPUdb.URL`.
+        """
+        live = [ queue for queue in self.worker_queues if queue is not None ]
+        if not live:
+            raise GPUdbException( "No live worker rank is available for "
+                                  "record retrieval; all {} worker rank "
+                                  "slot(s) are empty (removed ranks)"
+                                  "".format( len( self.worker_queues ) ) )
+        return GPUdb.URL( random.choice( live ).get_url() )
+    # end _random_live_worker_url
+
+
+    def _log_lookup_page( self, count, offset, has_more, total, worker ):
+        self.__log_debug( "Lookup page of {} record(s) at offset {}; has_more_records={}, "
+                          "total={}, from {}".format( count, offset, has_more, total,
+                                                       "the head node" if worker is None else worker ) )
+    # end _log_lookup_page
+
+
+    def __lookup( self, endpoint, key_values, expression, options, offset, columns = None,
+                  limit = None, pinned_url = None ):
+        """A lookup of either kind; see :meth:`get_records_by_key`.  ``limit``
+        is the page's size, None for the server's own; ``pinned_url`` is the
+        worker rank a :class:`Lookup` drew for its pages, None to choose by
+        the key or the expression.
+        """
         # Validate input parameter 'options'
         if not isinstance( options, (dict, type(None)) ):
             raise GPUdbException( "Parameter 'options' must be a"
@@ -4566,14 +4941,18 @@ class RecordRetriever:
         curr_count_cluster_switches = self.num_cluster_switches
 
         try:
-            url = self.__lookup_url( key_values, keys_given, composite,
-                                     sorted_lookup = bool( request_options.get( "sort_by" ) ) )
+            if pinned_url is not None:
+                url = pinned_url
+            else:
+                url = self.__lookup_url( key_values, keys_given, composite,
+                                         sorted_lookup = bool( request_options.get( "sort_by" ) ) )
 
             if self.__is_log_level_trace_enabled():
                 self.__log_trace( "Retrieving key values {} with expression <{}> from {}"
                                   "".format( key_values, composite, url ) )
 
-            response, raw_response = self.__request( endpoint, url, request_options, offset, columns )
+            response, raw_response = self.__request( endpoint, url, request_options, offset, columns,
+                                                     limit )
             if not response.is_ok():
                 raise GPUdbException( response.get_error_msg() )
 
@@ -4635,11 +5014,13 @@ class RecordRetriever:
                       or updated_worker_queues
                       or (retrieval_attempt_timestamp < self._shard_update_time) )
             if retry:
+                self.__refuse_to_go_on_from( pinned_url, ex )
                 # Fetch the records again, from wherever they now are -- the
                 # same page of them
                 try:
                     self.__log_debug( "Retrying fetching the records" )
-                    return self.__lookup( endpoint, key_values, expression, options, offset, columns )
+                    return self.__lookup( endpoint, key_values, expression, options, offset, columns,
+                                          limit, pinned_url )
                 except Exception as ex2:
                     # Re-setting the exception since we may re-try again
                     raise GPUdbException( GPUdbException.stringify_exception( ex2 ) )
@@ -4662,10 +5043,12 @@ class RecordRetriever:
                       or (retrieval_attempt_timestamp < self._shard_update_time) )
 
             if retry:
+                self.__refuse_to_go_on_from( pinned_url, ex )
                 # We need to fetch the records again: the same page of them
                 try:
                     self.__log_debug( "Retrying fetching the records" )
-                    return self.__lookup( endpoint, key_values, expression, options, offset, columns )
+                    return self.__lookup( endpoint, key_values, expression, options, offset, columns,
+                                          limit, pinned_url )
                 except Exception as ex2:
                     # Re-setting the exception since we may re-try again
                     raise GPUdbException( GPUdbException.stringify_exception( ex2 ) )
@@ -4677,22 +5060,40 @@ class RecordRetriever:
     # end __lookup
 
 
+    @staticmethod
+    def __refuse_to_go_on_from( pinned_url, failure ):
+        """A page pinned to one rank is not tried again: the routing was
+        rebuilt, so the rank may be gone, and a page from another rank could
+        repeat or skip records.
+        """
+        if pinned_url is not None:
+            raise GPUdbException( "The lookup cannot go on from rank {} after a change "
+                                  "of cluster or shard mapping: {}"
+                                  "".format( pinned_url, str( failure ) ) )
+    # end __refuse_to_go_on_from
+
+
     def __lookup_url( self, key_values, keys_given, composite, sorted_lookup = False ):
         """The URL a lookup goes to: the head node, where multi-head I/O is off,
-        or no key values are given for a sharded table, or neither key values
-        nor an expression for a replicated one, or a replicated table's lookup
-        is sorted (a worker rank does not sort, and the head node did before);
-        otherwise a worker rank -- the one holding the key's shard, or, for a
-        replicated table, a live one picked by the lookup's expression, so that
-        the pages of one lookup come from one worker.
+        or the lookup asks the server to sort its records (a worker rank does
+        not sort, and refuses the request, whatever the table), or no key
+        values are given for a sharded table, or neither key values nor an
+        expression for a replicated one; otherwise a worker rank -- the one holding the key's shard, or, for a
+        replicated table, a live one picked by the lookup's expression mixed
+        with a value drawn once per retriever, so that this retriever's pages
+        of one lookup come from one worker while other retrievers spread the
+        same expression over the ranks.
         """
         if self.use_head_node:
             # The worker list is the head node's own single-entry list in
             # this case; see the note where use_head_node is set
             return GPUdb.URL( self.worker_queues[0].get_url() )
 
+        if sorted_lookup:
+            return self.gpudb.get_url( stringified = False )
+
         if self.is_table_replicated:
-            if (not composite) or sorted_lookup:
+            if not composite:
                 return self.gpudb.get_url( stringified = False )
             live = [ index for index, queue in enumerate( self.worker_queues ) if queue is not None ]
             if not live:
@@ -4700,7 +5101,7 @@ class RecordRetriever:
                                       "record retrieval; all {} worker rank "
                                       "slot(s) are empty (removed ranks)"
                                       "".format( len( self.worker_queues ) ) )
-            index = live[ zlib.crc32( composite.encode( "utf-8" ) ) % len( live ) ]
+            index = live[ (zlib.crc32( composite.encode( "utf-8" ) ) ^ self.__rank_salt) % len( live ) ]
             return GPUdb.URL( self.worker_queues[ index ].get_url() )
 
         if not keys_given:
@@ -4720,6 +5121,7 @@ class RecordRetriever:
                 # ORDER IS LOAD-BEARING: the rebuild reads use_head_node
                 # to decide which worker list to construct, so the flag must
                 # be set first.
+                self._head_node_requested = True
                 self.use_head_node = True
                 self.__reconstruct_worker_queues()
                 # Post-condition, asserted rather than assumed: with the
@@ -4766,7 +5168,7 @@ class RecordRetriever:
     # end __lookup_url
 
 
-    def __request( self, endpoint, url, options, offset, columns ):
+    def __request( self, endpoint, url, options, offset, columns, limit = None ):
         """Sends a lookup to the given URL, and returns the response, and,
         for one by column, the raw response its records are decoded from.
         """
@@ -4775,7 +5177,7 @@ class RecordRetriever:
         if columns is not None:
             obj[ 'column_names' ] = columns
         obj[ 'offset'     ] = offset
-        obj[ 'limit'      ] = self.gpudb.END_OF_SET
+        obj[ 'limit'      ] = self.gpudb.END_OF_SET if limit is None else limit
         obj[ 'encoding'   ] = "binary"
         obj[ 'options'    ] = self.gpudb._GPUdb__sanitize_dicts( options )
 

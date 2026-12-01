@@ -108,7 +108,7 @@ def connect(
 
     # Set client_name and client_version for DB API connections
     # If user/framework provides these values, chain them with DBAPI identification
-    # Final User-Agent format: "<user_app>/<user_ver> kinetica-dbapi/<api_ver> kinetica-api-python/..."
+    # Final X-Kinetica-Client header: "<user_app>/<user_ver> kinetica-dbapi/<api_ver> kinetica-api-python/..."
     if gpudb_options is None:
         gpudb_options = {}
 
@@ -121,9 +121,9 @@ def connect(
     user_client_version = gpudb_options.get("client_version")
 
     if user_client_name and user_client_version:
-        # Both provided: build chained User-Agent prefix
+        # Both provided: build the chained client header prefix
         # Format: "user_app/user_ver kinetica-dbapi/api_ver" stored as name, with placeholder version
-        # The GPUdb.__build_user_agent_string will produce: "{name}/{version} kinetica-api-python/..."
+        # The GPUdb client header builder will produce: "{name}/{version} kinetica-api-python/..."
         # So we put the full chain (minus trailing part) in name and use a version marker
         chained_prefix = f"{user_client_name}/{user_client_version} {dbapi_client_name}"
         gpudb_options["client_name"] = chained_prefix

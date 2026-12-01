@@ -131,3 +131,49 @@ def request_timeout( connect_timeout, read_timeout ):
         connect = read_timeout
     return (connect, read_timeout)
 # end request_timeout
+
+
+class RequestBody( object ):
+    """A request's body that records whether it was written in full.
+
+    A request that failed is safe to send again if the server cannot have
+    acted on it, and that turns on whether the whole of it was written before
+    the failure.  The transport does not say:  it reports a connection reset
+    while writing the body, and one after it while waiting for the reply, as
+    the same error.  So the body keeps the record itself.  The transport reads
+    it block by block, writing each before asking for the next, and asks once
+    more after the last; that final, empty read is made only when every block
+    before it has been written.
+
+    The body is handed over as one block, whatever size is asked for, so that
+    it is written by one call as a plain bytes body is.
+
+    It can be written more than once:  the transport writes the same body
+    again when it follows a redirect that keeps the method (307, 308).  Each
+    pass hands the whole body over afresh, and the record is of the pass under
+    way.
+    """
+
+    def __init__( self, data ):
+        self.data     = data
+        self._handed  = False
+        # Nothing to write is written in full from the start
+        self.written_in_full = (len( data ) == 0)
+    # end __init__
+
+    def __len__( self ):
+        return len( self.data )
+    # end __len__
+
+    def read( self, size = -1 ):
+        if self._handed:
+            # The end of a pass:  every block before this was written.  The
+            # next read begins another pass, should there be one.
+            self._handed = False
+            self.written_in_full = True
+            return b""
+        self._handed = True
+        self.written_in_full = False
+        return self.data
+    # end read
+# end class RequestBody

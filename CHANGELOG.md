@@ -3,6 +3,85 @@
 ## Version 7.2
 
 
+### Version 7.2.3.16 - 2026-12-01
+
+#### Added
+-   `RecordRetriever.lookup()` for paged distributed key lookups.
+-   `GPUdbIngestor.json_options` can be set after ingestor construction and
+    apply to the records queued afterwards.
+
+#### Changed
+-   A request written in full that gets no complete reply -- the response
+    timed out, or the connection closed or reset -- is **no longer sent
+    again** to the same server:  the client fails over, or with a single
+    cluster reports the failure after one attempt.
+-   The mechanism and reasons for retrying requests against the same cluster
+    before failing over; a cluster whose HA clients are still initializing will
+    have requests to it retried with a back-off.
+-   A `Retry-After` header on a 503 is no longer waited on.
+-   An HTTP 404, and a 4xx whose body is not the server's own reply -- a
+    gateway's page, in whatever encoding, or no body at all -- are reported
+    to the caller at once; on a binary request they used to fail over.
+-   An error reply whose message merely contains `Connection refused` or
+    `Connection reset` -- of a data source the request named, say -- is
+    returned as the error it is; it used to fail the request over.
+-   A TLS handshake that the server closes or resets is tried again, then
+    failed over; it used to be reported as a certificate problem.  A
+    certificate, trust or protocol failure is reported after one handshake.
+-   `GPUdb.Options.max_retries` defaults to 3; it was 5.
+-   The fail-back poller uses the connection's `max_retries` for its checks
+    of the primary cluster.
+-   `GPUdbIngestor.retry_count` defaults to 7; it was 3.  It is now a batch's
+    whole budget of re-sends to one server, used in place of the connection's
+    `max_retries`; the two used to multiply, to 24 copies of a batch.
+-   `GPUdbIngestor` sends a batch again, after a failure that leaves the
+    first copy's outcome unknown, only into a table with a primary key, where
+    the server skips the records the first copy stored.  `get_warnings()`
+    then reports the primary key collisions the second copy met as records
+    that may already have been stored, and `get_errors()` leaves them out.
+    Into a table with no primary key, the batch is failed over instead.
+-   Distributed key lookups on a replicated table are now pinned to a
+    randomly-chosen rank after the first read.
+-   The check that the cluster chosen first is usable, made while connecting,
+    has the full timeout and is sent again as the client's other reads are;
+    it was sent once, with a 2 second timeout.  A client that connects to a
+    cluster that is down takes longer to move on to the next.
+-   Switched client version header from `User-Agent` to `X-Kinetica-Client`.
+
+#### Deprecated
+-   `GPUdb.user_agent`, for `GPUdb.client_header`; it returns the
+    `X-Kinetica-Client` header's value.
+-   `GPUdb.ping()` with no URL; Use `ping(url)` instead.
+
+#### Fixed
+-   The checks the client makes for itself that a table exists -- before
+    loading a DataFrame into it, and in the table monitor -- were not sent
+    again after a failure that leaves the first copy's outcome unknown, as
+    the client's other reads are; they failed over, or failed, at once.
+-   Fail-back with OAuth authentication.
+-   Properly reported `GPUdbIngestor` construction errors when confirming target
+    table.
+-   Distributed key lookups given a sort option now go to the head node instead
+    of erroring out on worker ranks which don't support sorting.
+-   A `GPUdbIngestor` or `RecordRetriever` whose connection moves to a
+    cluster where the worker ranks cannot be reached uses that cluster's head
+    node, and uses the worker ranks again once it is on a cluster where they
+    answer.  It used to keep routing by the shard mapping into a worker list
+    that held the head node alone, and raised "Sharded worker index is out of
+    bound"; and one made where multi-head was not usable stayed on the head
+    node of every later cluster.  An object asked to use the head node -- by
+    a worker list made with `use_head_node_only`, for a replicated table, or
+    with auto-discovery off -- still keeps to it.
+-   Distributed operations on a cluster with one or more ranks removed or moved.
+-   An IPv6 address in a URL keeps its brackets: `http://[::1]:9191` was
+    turned into `http://::1:9191`, which could not be connected to.
+    `GPUdb.URL.host`, and so `GPUdb.host`, gives an IPv6 address with its
+    brackets, so that a URL can be built from it.
+-   The documentation of `GPUdb.HAFailoverOrder` and of
+    `GPUdb.Options.ha_failover_order` gave `RANDOM` as the default; it is
+    `SEQUENTIAL`.
+
+
 ### Version 7.2.3.15 - 2026-11-18
 
 #### Added

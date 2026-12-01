@@ -25,12 +25,12 @@ from decimal import Decimal
 from io import BytesIO
 
 import requests
-from urllib3.util.retry import Retry
 
 from urllib.parse import urlencode
 from urllib.parse import urlparse
 from gpudb.user_agent import USER_AGENT
 from gpudb import gpudb_http as _http
+from gpudb import gpudb_retry_rules as _retry_rules
 
 import base64
 import copy
@@ -51,6 +51,7 @@ import datetime as _datetime
 import types as _types
 
 import collections
+import contextlib
 from collections.abc import Iterator
 
 long = int
@@ -182,8 +183,6 @@ class C:
     _DB_EXITING_ERROR_MESSAGE         = "Kinetica is exiting"
     _DB_OFFLINE_ERROR_MESSAGE         = "Kinetica is offline"
     _DB_SYSTEM_LIMITED_ERROR_MESSAGE  = "system-limited-fatal"
-    _DB_CONNECTION_REFUSED            = "Connection refused"
-    _DB_CONNECTION_RESET              = "Connection reset"
     _DB_EOF_FROM_SERVER_ERROR_MESSAGE = "Unexpected end of file from server"
     _DB_SHUTTING_DOWN_ERROR_MESSAGE   = "System shutting down"
     _DB_DRAINING_HAQ_ERROR_MESSAGE    = "Unavailable: Draining HA queue"
@@ -196,6 +195,7 @@ class C:
     # Internally used headers
     _HEADER_ACCEPT        = "Accept"
     _HEADER_AUTHORIZATION = "Authorization"
+    _HEADER_CLIENT        = "X-Kinetica-Client"
     _HEADER_CONTENT_TYPE  = "Content-type"
     _HEADER_HA_SYNC_MODE  = "X-Kinetica-Group"
     _HEADER_SESSION       = "X-Kinetica-Session"
@@ -3842,12 +3842,22 @@ class _FailbackPollerService:
                 options.username = self.db.username
                 options.password = self.db.password
                 options.skip_ssl_cert_verification = self.db.skip_ssl_cert_verification
+                # The client's own credentials and trust, whichever it has:
+                # a client that authenticates with a token, or trusts its
+                # servers by a trust store, could not otherwise reach its
+                # primary here, and would never fail back
+                options.oauth_token = self.db.options.oauth_token
+                options.trust_store_file_path = self.db.options.trust_store_file_path
+                # The primary gets the chance the client's own cluster gets
+                options.max_retries = self.db.max_retries
 
                 # Reset running flag for HA queue draining check
                 kinetica_running = False
 
                 with GPUdb(str(self.primary_url), options) as conn:
-                    response = conn.show_system_status()
+                    # The poller's own reads:  sent again like any of the client's
+                    with GPUdb._own_read():
+                        response = conn.show_system_status()
                     if _Util.is_ok(response):
                         status_map = response['status_map']
                         # Check for the existence of the 'ha_status' key in the dictionary
@@ -3872,7 +3882,8 @@ class _FailbackPollerService:
                                         # serve queries before failing back.
                                         try:
                                             ts = time.time_ns() // 1_000_000
-                                            resp_ts = conn.query_one(f"SELECT {ts}")[0]
+                                            with GPUdb._own_read():
+                                                resp_ts = conn.query_one(f"SELECT {ts}")[0]
                                             
                                             if ts != resp_ts:
                                                 self.logger.warning(f"Kinetica running on primary cluster at [{self.primary_url}], but query check failed to return expected result--instead [{resp_ts}] != [{ts}]")
@@ -3986,6 +3997,7 @@ class GPUdb(object):
     _protected_headers = [
         C._HEADER_ACCEPT,
         C._HEADER_AUTHORIZATION,
+        C._HEADER_CLIENT,
         C._HEADER_CONTENT_TYPE,
         C._HEADER_HA_SYNC_MODE,
         C._HEADER_SESSION
@@ -3999,20 +4011,12 @@ class GPUdb(object):
         requests.codes.bad_gateway             # 502 - rank-0 killed with HTTPD gives this
     ]
 
-    __endpoint_server_error_magic_strings = [
-        C._DB_EXITING_ERROR_MESSAGE,
-        C._DB_OFFLINE_ERROR_MESSAGE,
-        C._DB_SYSTEM_LIMITED_ERROR_MESSAGE,
-        C._DB_CONNECTION_REFUSED,
-        C._DB_CONNECTION_RESET,
-        C._DB_QUERY_PLANNER_DOWN_ERROR_MESSAGE
-    ]
 
     # Default host manager port for http and httpd
     _DEFAULT_HOST_MANAGER_PORT       = 9300
     _DEFAULT_HTTPD_HOST_MANAGER_PORT = 8082
     _DEFAULT_FAILBACK_POLLING_INTERVAL = 5
-    _HTTP_REQUEST_MAX_RETRY_ATTEMPTS = 5
+    _HTTP_REQUEST_MAX_RETRY_ATTEMPTS = 3
     _HTTP_CONNECTION_POOL_SIZE = 20
     _HTTP_CONNECTION_POOL_TIMEOUT = 20
 
@@ -4094,18 +4098,18 @@ class GPUdb(object):
         Available enumerations are:
 
         * RANDOM  --  Randomly choose the backup cluster from the available
-          clusters.  This is the default mode.
+          clusters.
         * SEQUENTIAL -- Choose the cluster sequentially from the list of
           clusters (the union of the user given clusters and
-          auto-discovered clusters).
+          auto-discovered clusters).  This is the default mode.
         """
 
         # Randomly choose the backup cluster from the available
-        # clusters.  This is the default mode.
+        # clusters.
         RANDOM     = "RANDOM"
         # Choose the cluster sequentially from the list of
         # clusters (the union of the user given clusters and
-        # auto-discovered clusters).
+        # auto-discovered clusters).  This is the default mode.
         SEQUENTIAL = "SEQUENTIAL"
     # end inner class HAFailoverOrder
 
@@ -4535,7 +4539,8 @@ class GPUdb(object):
         def ha_failover_order(self):
             """Gets the current inter-cluster failover order.  This indicates
             in which order--sequential or random--the backup clusters would be
-            used when an inter-cluster failover event happens.  Default is RANDOM.
+            used when an inter-cluster failover event happens.  Default is
+            SEQUENTIAL.
             """
             return self.__ha_failover_order
 
@@ -4544,7 +4549,8 @@ class GPUdb(object):
         def ha_failover_order(self, value):
             """Sets the inter-cluster failover order.  This indicates
             in which order--sequential or random--the backup clusters would be
-            used when an inter-cluster failover event happens.  Default is RANDOM.
+            used when an inter-cluster failover event happens.  Default is
+            SEQUENTIAL.
             """
             if isinstance( value, str ):
                 # Need to convert to all upper case for normalization
@@ -4603,29 +4609,34 @@ class GPUdb(object):
 
         @property
         def hostname_regex(self):
-            """Gets the regex pattern to be used to filter URLs of the servers.
-            If null, then the first URL encountered per rank will be used.
-            Returns a compiled regex object or None if no regex is being used.
+            """The regex, compiled, that selects among the addresses the
+            server advertises for each of its ranks, the head rank's
+            included; None, the default, keeps every address.  See the
+            setter for how it is matched.
             """
             return self.__hostname_regex
 
 
         @hostname_regex.setter
         def hostname_regex(self, value):
-            """Sets the IP address or hostname regex against which the server's
-            rank URLs would be matched when auto-discovering them.  If None, then
-            the first URL for any given rank would be used (if multiple are
-            available in the system properties).
+            """Sets the regex that selects among the addresses the server
+            advertises for each of its ranks, the head rank's included, when
+            they are discovered.
 
-            Note that the regex MUST NOT have the protocol or the port; it
-            should be a regular expression ONLY for the hostname/IP address.
+            It is matched against the host part of an address only -- never
+            the scheme, the port or the path -- as a prefix match: anchored
+            at the start and not at the end, so ``172\\.17\\.`` selects every
+            address in that range, and a pattern meant to name one address
+            needs a trailing ``$``, as ``10\\.0\\.0\\.1`` also selects
+            ``10.0.0.10``.  Every address of a rank whose host it matches is
+            kept, in the server's order, and the first that answers is used.
+            Where it matches none of a cluster's advertised addresses, the
+            cluster is used through a URL given to the client that it does
+            match, without multi-head I/O; the connection fails only if it
+            matches none of those either.
 
-            Note also that the regex must match all servers in all clusters of
-            the ring, as there is only one in use per connection.
-
-            Allowed types are string, a compiled regex object, or None (to
-            indicate no regex is to be used for URL matching--just take the
-            first one from a list of URLs).  The default is None.
+            One regex serves every cluster of the ring.  Given as a string or
+            a compiled pattern; None, the default, keeps every address.
             """
             if value is None:
                 self.__hostname_regex = value
@@ -5359,14 +5370,30 @@ class GPUdb(object):
 
         @property
         def max_retries(self):
-            """Gets the maximum number of retry attempts for HTTP requests.
+            """Gets the number of times a request is sent again to the same
+            server, where a re-send is allowed, before it is failed over to
+            another cluster or its failure is reported.  The default is 3.
+
+            A request is sent again when the server cannot have acted on the
+            first copy:  the connection could not be made, or was lost before
+            the request was written in full; the server was too busy to take
+            it (HTTP 502, 503 or 504); or a rank refused it while not yet
+            ready.  A request whose outcome is unknown -- written in full,
+            with no complete reply -- is sent again only if it is a read the
+            client makes for its own work, since a second copy of a write
+            could apply it twice.  A reply that reports the server's state
+            (offline, shutting down and the like) is not sent again.
+
+            A bulk-insert batch has its own count,
+            :attr:`GPUdbIngestor.retry_count`, in place of this one.
             """
             return self.__max_retries
 
         @max_retries.setter
         def max_retries(self, value):
-            """Sets the maximum number of retry attempts for HTTP requests.
-            Must be an integer value greater than or equal to zero.
+            """Sets the number of times a request is sent again to the same
+            server; see the getter.  Must be an integer value greater than or
+            equal to zero; 0 sends every request once.
             """
             try:
                 value = int( value )
@@ -5386,15 +5413,17 @@ class GPUdb(object):
 
         @property
         def client_name(self):
-            """Gets the client application name to be included in the User-Agent
-            header for HTTP requests.
+            """Gets the client application name to be included in the
+            X-Kinetica-Client header, which identifies the client to the
+            server with each HTTP request.
             """
             return self.__client_name
 
         @client_name.setter
         def client_name(self, value):
-            """Sets the client application name to be included in the User-Agent
-            header for HTTP requests.  Must be a string or None.
+            """Sets the client application name to be included in the
+            X-Kinetica-Client header, which identifies the client to the
+            server with each HTTP request.  Must be a string or None.
 
             Default is None.
             """
@@ -5408,15 +5437,16 @@ class GPUdb(object):
 
         @property
         def client_version(self):
-            """Gets the client application version to be included in the User-Agent
-            header for HTTP requests.
+            """Gets the client application version to be included in the
+            X-Kinetica-Client header, after the client application name.
             """
             return self.__client_version
 
         @client_version.setter
         def client_version(self, value):
-            """Sets the client application version to be included in the User-Agent
-            header for HTTP requests.  Must be a string or None.
+            """Sets the client application version to be included in the
+            X-Kinetica-Client header, after the client application name.
+            Must be a string or None.
 
             Default is None.
             """
@@ -5818,6 +5848,12 @@ class GPUdb(object):
             # Default hostname
             if hostname is None:
                 hostname = "127.0.0.1"
+
+            # An IPv6 address keeps its brackets, in the host as in the full
+            # URL:  without them its last group reads as the port, and no
+            # URL built from the host can be used
+            if ':' in hostname:
+                hostname = "[{}]".format( hostname )
 
             # Check if port is out-of-bounds
             try:
@@ -6792,7 +6828,7 @@ class GPUdb(object):
     """
 
     # The version of this API
-    api_version = "7.2.3.15"
+    api_version = "7.2.3.16"
 
     # -------------------------  GPUdb Methods --------------------------------
 
@@ -6930,8 +6966,9 @@ class GPUdb(object):
         _UA_DISALLOWED = re.compile(r"[^\w.\-/ ]")
         return _UA_DISALLOWED.sub("_", value)
 
-    def __build_user_agent_string(self):
-        """Builds the user agent string sent in the HTTP header of each request.
+    def __build_client_header(self):
+        """Builds the client identification sent in the X-Kinetica-Client
+        header of each request.
 
         Format: [<client_name>[/<client_version>] ]kinetica-api-python/<ver> (Python/...; OS/...; arch)
 
@@ -7176,13 +7213,6 @@ class GPUdb(object):
 
         # set up the HTTP client to be used later on
         self.__session = requests.Session()
-        self.__retry_strategy = Retry(
-            total=self.__max_retries,
-            read=self.__max_retries,
-            status_forcelist=[requests.codes.bad_gateway, requests.codes.service_unavailable],
-            allowed_methods=["GET", "POST", "PUT"],
-            raise_on_status = False
-        )
 
         # High-throughput HTTP adapter configuration.
         # urllib3's defaults are pool_connections=10, pool_maxsize=10.  With
@@ -7203,9 +7233,14 @@ class GPUdb(object):
                                                           self.options.tcp_keep_interval,
                                                           self.options.tcp_keep_count )
 
+        # The transport sends a request once.  Every re-send is made by
+        # __send_with_retries(), which knows what failed and whether the
+        # request had been written in full; the transport would send again
+        # after a response timeout or a reset, when the server may already
+        # have applied the request.
         self.__adapter = _http.TransportAdapter(
             socket_options,
-            max_retries=self.__retry_strategy,
+            max_retries=0,
             pool_connections=256,
             pool_maxsize=self.options.max_connections_per_host,
             pool_block=False,
@@ -7214,7 +7249,10 @@ class GPUdb(object):
         # Not the custom headers, which each request carries itself (see
         # __create_common_headers), so that removing one stops it being sent
         self.__session.headers[C._HEADER_SESSION] = self.__session_id
-        self.__session.headers["User-Agent"] = self.__build_user_agent_string()
+        # The client identifies itself in its own header, which a caller
+        # cannot set or remove; User-Agent is the HTTP library's own, and a
+        # caller may set it like any other header
+        self.__session.headers[C._HEADER_CLIENT] = self.__build_client_header()
         
         self.__session.mount("http://", self.__adapter)
         self.__session.mount("https://", self.__adapter)
@@ -7233,7 +7271,7 @@ class GPUdb(object):
         )
 
         self.__session_fast.headers[C._HEADER_SESSION] = self.__session_id
-        self.__session_fast.headers["User-Agent"] = self.__session.headers["User-Agent"]
+        self.__session_fast.headers[C._HEADER_CLIENT] = self.__session.headers[C._HEADER_CLIENT]
 
         self.__session_fast.mount("http://", self.__adapter_fast)
         self.__session_fast.mount("https://", self.__adapter_fast)
@@ -7271,16 +7309,16 @@ class GPUdb(object):
         # (failover or auto-discovery disabled) deliberately connect to the given
         # URL as-is, so status probes and the failback poller can still read a
         # draining primary.
-        # Use the quick status-check variant here (fast timeout, no retries),
-        # matching the acceptance test in the failover loop (__switch_url).  A
-        # healthy cluster answers /show/system/status well within the quick
-        # timeout; a down or slow-because-draining cluster is one we want to
-        # fail away from anyway, so probing it with the full timeout + retries
-        # only adds latency and log noise at connect time.
+        # A check made while connecting is not a probe:  it is the client's
+        # own read, with the full timeout, and is sent again like any other
+        # where the retry rules allow.  A client that connects while the
+        # server is under heavy load relies on that to get through; the quick
+        # check, sent once with a short timeout, is for a client that is
+        # already connected and is choosing between clusters (__switch_url).
         if ( (not self.__disable_failover)
              and (not self.__disable_auto_discovery)
              and not self.__is_cluster_usable( self.get_url( stringified = False ),
-                                               quick_check = True ) ):
+                                               quick_check = False ) ):
             self.__log_info( "Initially-selected cluster {} is not usable "
                              "(down or draining); failing over during connect"
                              "".format( self.get_url() ) )
@@ -7300,6 +7338,296 @@ class GPUdb(object):
         if not self.__perform_version_check():
             self.__log_warn("API and server versions don't match")
     # end __construct
+
+    # How deeply each thread is nested in _own_read() scopes
+    __own_read_depth = threading.local()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _own_read():
+        """A scope for a read the client makes itself -- to check that a
+        table exists or describe it, a type, the shard mapping or the server,
+        or to check the cluster -- so
+        that it is sent again to the same server after a failure that leaves
+        the first copy's outcome unknown.  A read changes nothing, so a second
+        copy cannot apply anything twice.
+
+        Every request the calling thread sends within the scope is treated
+        so, which is why the scope wraps the client's own request and nothing
+        a caller supplied::
+
+            with GPUdb._own_read():
+                response = db.show_table( table_name, options = {} )
+
+        A probe is still sent once.
+        """
+        depth = GPUdb.__own_read_depth
+        depth.value = getattr( depth, "value", 0 ) + 1
+        try:
+            yield
+        finally:
+            depth.value -= 1
+    # end _own_read
+
+    @staticmethod
+    def _is_own_read():
+        """Whether the calling thread is sending a read the client makes
+        itself; see :meth:`_own_read`.
+        """
+        return getattr( GPUdb.__own_read_depth, "value", 0 ) > 0
+    # end _is_own_read
+
+    def __send_with_retries( self, session, url, endpoint, headers, body, timeout,
+                             retries, message_of, send_once = False,
+                             method = "POST", full_url = None ):
+        """Sends a request, sending it again to the same server while it
+        fails in a way the retry rules (:mod:`gpudb.gpudb_retry_rules`) allow
+        a re-send for, up to its budget of retries.  Every re-send of the
+        request is made here and counted against the one budget, whatever
+        failure caused it.
+
+        A failure that leaves the first copy's outcome unknown -- the request
+        was written in full and no complete reply came back, or a rank failed
+        while handling it -- is sent again only for a request that is
+        repeatable:  one marked so, a read the client sends itself, or one to
+        an endpoint that is repeatable whoever sends it.  A request refused by
+        a rank that is rebuilding its HA client is sent again after a wait
+        that grows with each re-send, so that the budget outlasts the seconds
+        the rank takes; the wait is the only difference, and each such re-send
+        is counted like any other.
+
+        Does not fail over, and raises nothing of its own.
+
+        Parameters:
+            session (requests.Session)
+                The HTTP session to send through.
+
+            url (GPUdb.URL)
+                The server to send the request to.
+
+            endpoint (str)
+                The endpoint, with its query string if any.
+
+            headers (dict)
+                The request's headers.
+
+            body (bytes or str)
+                The request's body; None for a request without one.
+
+            timeout
+                The request's timeout, as requests takes it.
+
+            retries (gpudb_retry_rules.RequestRetries)
+                The request's budget of re-sends to one server, and whether it
+                is repeatable; None for the connection's budget and a request
+                that is not.  Its count of re-sends, and what they left
+                behind, are updated.
+
+            message_of (callable)
+                Given an error reply and its body, returns the message the
+                body carries, or None; it must not raise.
+
+            send_once (bool)
+                If True, the request is a probe:  never sent again.
+
+            method (str)
+                The HTTP method, "POST" or "GET".  Default is "POST".
+
+            full_url (str)
+                The whole URL to send to, where it is not `url` followed by
+                `endpoint`.  Default is None.
+
+        Returns:
+            A tuple of the reply, its body, and -- for an error reply -- what
+            the retry rules make of it (a gpudb_retry_rules.Reply) and its
+            message; None for both otherwise.  An error reply returned is one
+            that is not sent again, or whose budget is spent.
+
+        Raises:
+            What the last attempt raised, if it got no complete reply.
+        """
+        if retries is None:
+            retries = _retry_rules.RequestRetries()
+
+        budget     = 0 if send_once else retries.budget( self.__max_retries )
+        repeatable = ( retries.repeatable
+                       or GPUdb._is_own_read()
+                       or _retry_rules.is_repeatable_endpoint( endpoint ) )
+        if full_url is None:
+            full_url = f"{url.url}{endpoint}"
+
+        if isinstance( body, str ):
+            body = body.encode( "utf-8" )
+        track_body = isinstance( body, (bytes, bytearray) ) and (len( body ) > 0)
+
+        # Counted afresh for each server:  the budget is of re-sends to one
+        resends = 0
+        waits   = 0
+        while True:
+            # A fresh record for each attempt of whether the request was
+            # written in full
+            request_body = _http.RequestBody( body ) if track_body else body
+
+            failure = None
+            reply   = None
+            message = None
+            try:
+                if method == "GET":
+                    response = session.get( full_url, headers = headers, timeout = timeout )
+                else:
+                    response = session.post( full_url, headers = headers,
+                                             data = request_body, timeout = timeout )
+                # Read the reply here, so that losing the connection part-way
+                # through it is a failure of this attempt; this also releases
+                # the connection back into the pool
+                response_data = response.content
+            except Exception as ex:
+                failure = ex
+                cause   = GPUdbException.stringify_exception( ex )
+                # Whether a request without a body was written is not known
+                resend  = _retry_rules.of_send_failure(
+                        ex, request_body.written_in_full if track_body else None )
+            else:
+                if response.status_code < requests.codes.bad_request:
+                    return (response, response_data, None, None)
+
+                message = message_of( response, response_data )
+                reply   = _retry_rules.of_reply( response.status_code, response.reason, message )
+                resend  = _retry_rules.resend_of_reply( reply )
+                cause   = "status code {}: {}".format( response.status_code,
+                                                       message or response.reason )
+            # end try
+
+            may_resend = ( (resend is _retry_rules.Resend.ALWAYS)
+                           or (resend is _retry_rules.Resend.AFTER_WAIT)
+                           or ((resend is _retry_rules.Resend.IF_REPEATABLE) and repeatable) )
+
+            if (not may_resend) or (resends >= budget):
+                if failure is not None:
+                    raise failure
+                return (response, response_data, reply, message)
+
+            resends += 1
+            retries.resends += 1
+            if resend is _retry_rules.Resend.IF_REPEATABLE:
+                retries.note_resent_after_uncertain_failure( cause )
+
+            if resend is _retry_rules.Resend.AFTER_WAIT:
+                wait = _retry_rules.resend_wait_seconds( waits )
+                waits += 1
+                self.__log_debug( "Waiting {} s before retry #{} of request to {}; rank "
+                                  "not ready: {}".format( wait, resends, full_url, cause ) )
+                time.sleep( wait )
+
+            self.__log_debug( "Retry #{} of request to {} after: {}"
+                              "".format( resends, full_url, cause ) )
+        # end while
+    # end __send_with_retries
+
+    # How much of a text reply is read for its message; a gateway's error
+    # page or a short server message is well within it
+    __TEXT_REPLY_MESSAGE_LIMIT = 4096
+
+    @staticmethod
+    def __is_text_reply( response ):
+        """Whether a reply's body is text -- a gateway's or an HTTP server's
+        own page, say -- and so not a reply in the binary encoding.
+        """
+        content_type = response.headers.get( C._HEADER_CONTENT_TYPE ) or ""
+        return content_type.strip().lower().startswith( "text" )
+    # end __is_text_reply
+
+    def __message_of_binary_reply( self, response, response_data ):
+        """The message an error reply to a binary request carries:  the
+        server's own, from the binary encoding; the start of the text, for a
+        reply whose body is text; None if there is no body, or it cannot be
+        decoded.
+        """
+        if GPUdb.__is_text_reply( response ):
+            try:
+                return response_data[ : GPUdb.__TEXT_REPLY_MESSAGE_LIMIT ].decode( "utf-8", "replace" )
+            except Exception:
+                return None
+        try:
+            # The envelope alone:  an error reply carries nothing else
+            envelope = self.__read_orig_datum_cext( self.gpudb_schemas["gpudb_response"]["RSP_SCHEMA"],
+                                                    response_data, None, log_failure = False )
+            message = envelope[ 'message' ]
+            return message if isinstance( message, str ) else None
+        except Exception:
+            return None
+    # end __message_of_binary_reply
+
+    @staticmethod
+    def __message_of_json_reply( response_data ):
+        """The message an error reply in JSON carries; None if the body is
+        not JSON, as a gateway's own reply is not.
+        """
+        try:
+            if isinstance( response_data, (bytes, bytearray) ):
+                response_data = response_data.decode( "utf-8" )
+            message = json.loads( response_data ).get( "message" )
+            return message if isinstance( message, str ) else None
+        except Exception:
+            return None
+    # end __message_of_json_reply
+
+    def __raise_for_reply( self, url, response, reply, message ):
+        """Raises the exception an error reply calls for, once it is not sent
+        again:  a GPUdbExitException, which fails the request over, for a
+        reply the retry rules do not leave to the caller; an authorization
+        failure; or an endpoint that is not there.  Returns for any other
+        reply, which the caller of the request gets as it is.
+
+        The reply's message decides before its status does.
+        """
+        status_code = response.status_code
+
+        if (reply is not None) and (reply is not _retry_rules.Reply.REPORT):
+            if status_code in self.__http_response_triggering_failover:
+                msg = (f"Could not connect to database at '{url.url}' due to status "
+                       f"code {status_code}: {response.reason}")
+                if message:
+                    msg = f"{msg}; {message}"
+            elif message and (C._DB_SHUTTING_DOWN_ERROR_MESSAGE in message):
+                msg = "Kinetica shutting down"
+            elif message and (C._DB_DRAINING_HAQ_ERROR_MESSAGE in message):
+                msg = "Draining HA message queue"
+            else:
+                msg = message or f"status code {status_code}: {response.reason}"
+            self.__log_debug(f"Throwing EXIT exception from {url.url}; {msg}")
+            raise GPUdbExitException(msg)
+
+        if status_code in (requests.codes.UNAUTHORIZED, requests.codes.FORBIDDEN):
+            msg = f"Unauthorized access: '{response.reason}'"
+            self.__log_debug(msg)
+            raise GPUdbUnauthorizedAccessException(msg)
+
+        if ( (status_code == requests.codes.NOT_FOUND)
+             and ((not message) or GPUdb.__is_text_reply( response )) ):
+            # Not this server's own reply:  no such endpoint here, and no
+            # other cluster has it either
+            msg = (f"Endpoint not found ({url.url}) due to status "
+                   f"code {status_code}: {response.reason}")
+            self.__log_debug(f"Throwing GPUdb exception; {msg}")
+            raise GPUdbException(msg)
+    # end __raise_for_reply
+
+    def __raise_for_tls_failure( self, url, ex ):
+        """Raises the exception a TLS failure calls for.  A handshake the
+        server closed or reset is a connection that could not be made, and
+        fails over once its re-sends are spent.  Any other is a certificate,
+        trust or protocol problem, the same on every attempt and every
+        cluster, and goes to the caller with a hint of what to fix.
+        """
+        msg = f"Unable to execute SSL handshake with '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
+        if _retry_rules.is_handshake_cut_off( ex ):
+            self.__log_debug(msg)
+            raise GPUdbConnectionException(msg)
+        final_msg = self.__SSL_ERROR_MESSAGE_TEMPLATE.format(msg)
+        self.__log_debug(final_msg)
+        raise GPUdbUnauthorizedAccessException(final_msg)
+    # end __raise_for_tls_failure
 
     def __get_current_http_connection(self):
         return self.__session
@@ -8158,12 +8486,14 @@ class GPUdb(object):
         # Call /show/system/status at the given URL
         try:
             self.__log_debug( "Getting system status for URL: {}".format( str(url) ) )
-            sys_status = self.__submit_request( C._ENDPOINT_SHOW_SYSTEM_STATUS,
-                                                {"options": {}},
-                                                url = url,
-                                                timeout = self.__server_connection_timeout,
-                                                convert_to_attr_dict = True,
-                                                quick_check = quick_check )
+            # The client's own read; a quick check is still sent once
+            with GPUdb._own_read():
+                sys_status = self.__submit_request( C._ENDPOINT_SHOW_SYSTEM_STATUS,
+                                                    {"options": {}},
+                                                    url = url,
+                                                    timeout = self.__server_connection_timeout,
+                                                    convert_to_attr_dict = True,
+                                                    quick_check = quick_check )
             if not sys_status.is_ok():
                 raise GPUdbException( "Could not obtain system status: {}"
                                       "".format( sys_status.get_error_msg() ) )
@@ -8310,12 +8640,14 @@ class GPUdb(object):
         ha_status  = None
 
         try:
-            sys_status = self.__submit_request( C._ENDPOINT_SHOW_SYSTEM_STATUS,
-                                                {"options": {}},
-                                                url = url,
-                                                timeout = self.__server_connection_timeout,
-                                                convert_to_attr_dict = True,
-                                                quick_check = quick_check )
+            # The client's own read; a quick check is still sent once
+            with GPUdb._own_read():
+                sys_status = self.__submit_request( C._ENDPOINT_SHOW_SYSTEM_STATUS,
+                                                    {"options": {}},
+                                                    url = url,
+                                                    timeout = self.__server_connection_timeout,
+                                                    convert_to_attr_dict = True,
+                                                    quick_check = quick_check )
             if not sys_status.is_ok():
                 raise GPUdbException( "Could not obtain system status: {}"
                                       "".format( sys_status.get_error_msg() ) )
@@ -8410,10 +8742,12 @@ class GPUdb(object):
         # Call /show/system/properties at the given URL
         try:
             self.__log_debug( "Getting system properties for URL: {}".format( str(url) ) )
-            sys_prop_resp = self.__submit_request( C._ENDPOINT_SHOW_SYSTEM_PROPERTIES,
-                                                   {"options": {}},
-                                                   url = url,
-                                                   convert_to_attr_dict = True )
+            # The client's own read:  sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                sys_prop_resp = self.__submit_request( C._ENDPOINT_SHOW_SYSTEM_PROPERTIES,
+                                                       {"options": {}},
+                                                       url = url,
+                                                       convert_to_attr_dict = True )
         except GPUdbUnauthorizedAccessException as ex:
             # Any permission related problem should get propagated
             raise
@@ -8748,10 +9082,13 @@ class GPUdb(object):
             if head_rank_url is None:
                 head_rank_url = url
 
-            # The cluster record lists the live workers; a removed rank's
-            # slot matters only to routing, which resolves its own list
+            # The cluster record lists the live workers.  A removed rank's
+            # slot matters to routing, which indexes the list by rank, so
+            # the slots are kept for the record's first multi-head snapshot
+            worker_rank_slots = rank_urls
             rank_urls = [ rank_url for rank_url in rank_urls if rank_url is not None ]
         else:
+            worker_rank_slots = []
             # No ranks were found from system properties; so just use the given
             # URL as the head rank URL
             self.__log_debug( "Assigning head rank URL to the user-given one {}, as no server-known worker rank URLs found"
@@ -8780,6 +9117,15 @@ class GPUdb(object):
 
         # Kept for get_system_properties()
         cluster_info.system_properties = sys_props
+
+        # The snapshot multi-head objects route on until the connection's
+        # probe replaces it keeps the slot of a removed rank, as the probe's
+        # own does:  a probe that cannot refresh the addresses falls back to
+        # this list, and without the slots every rank above a removed one
+        # would be taken for the rank below it
+        if len( worker_rank_slots ) != len( rank_urls ):
+            cluster_info.multihead_snapshot = GPUdb.MultiHeadSnapshot(
+                worker_rank_slots if rank_urls else [], bool( rank_urls ) )
 
         # Check if this cluster is the primary cluster
         if ( self.primary_host
@@ -9397,17 +9743,29 @@ class GPUdb(object):
         return self.__encoding
 
     @property
-    def user_agent(self):
-        """Gets the User-Agent header sent with each request of this client:
-        the client name and version given in :class:`GPUdb.Options`, if any,
-        then this API's own.
+    def client_header(self):
+        """Gets the X-Kinetica-Client header sent with each request of this
+        client, which identifies it to the server:  the client name and
+        version given in :class:`GPUdb.Options`, if any, then this API's name
+        and version, the Python version and the operating system.
         """
-        return self.__session.headers[ "User-Agent" ]
+        return self.__session.headers[ C._HEADER_CLIENT ]
+
+    @property
+    def user_agent(self):
+        """Deprecated; use :attr:`client_header`.  The client identification
+        is sent in the X-Kinetica-Client header, not in User-Agent, which is
+        the HTTP library's own and may be set like any other header.  Returns
+        the X-Kinetica-Client header's value.
+        """
+        warnings.warn( "GPUdb.user_agent is deprecated; use GPUdb.client_header",
+                       category = DeprecationWarning, stacklevel = 2 )
+        return self.client_header
 
     @property
     def client_name(self):
         """Gets the client program name given in
-        :attr:`GPUdb.Options.client_name`, sent first in the User-Agent
+        :attr:`GPUdb.Options.client_name`, sent first in the X-Kinetica-Client
         header; None if none was given.
         """
         return self.options.client_name
@@ -9416,7 +9774,7 @@ class GPUdb(object):
     def client_version(self):
         """Gets the client program version given in
         :attr:`GPUdb.Options.client_version`, sent after the client name in
-        the User-Agent header; None if none was given.
+        the X-Kinetica-Client header; None if none was given.
         """
         return self.options.client_version
 
@@ -9542,7 +9900,9 @@ class GPUdb(object):
 
         if lookup_type:
             # Get the type info from the database
-            type_info = self.show_types( type_id = type_id, label = "" )
+            # The client's own read:  sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                type_info = self.show_types( type_id = type_id, label = "" )
             if not _Util.is_ok( type_info ):
                 raise GPUdbException( "Error in finding type {}: {}"
                                       "".format( type_id,
@@ -9620,7 +9980,9 @@ class GPUdb(object):
                 If the table cannot be shown, holds records of more than one
                 type, or its type is not the one given.
         """
-        response = self.show_table( table_name, options = {} )
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            response = self.show_table( table_name, options = {} )
         if not _Util.is_ok( response ):
             raise GPUdbException( "Could not show table '{}': {}"
                                   "".format( table_name, _Util.get_error_msg( response ) ) )
@@ -9693,7 +10055,9 @@ class GPUdb(object):
 
     def __known_record_type( self, type_id ):
         """The type of an ID, as a GPUdbRecordType, looked up."""
-        response = self.show_types( type_id = type_id, label = "", options = {} )
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            response = self.show_types( type_id = type_id, label = "", options = {} )
         if not _Util.is_ok( response ) or not response[ "type_schemas" ]:
             raise GPUdbException( "Unable to obtain type information for type {}: {}"
                                   "".format( type_id, _Util.get_error_msg( response ) ) )
@@ -10047,7 +10411,8 @@ class GPUdb(object):
                              response_schema=None,
                              convert_to_attr_dict=False,
                              return_raw_response_too=False,
-                             quick_check=False):
+                             quick_check=False,
+                             retries=None):
         """Submits an arbitrary request to GPUdb via the specified URL and
         decodes and returns response.
 
@@ -10104,6 +10469,12 @@ class GPUdb(object):
             quick_check (bool)
                 Optional argument.  If True, use the fast HTTP session for the
                 request.  Default is False.
+
+            retries (gpudb_retry_rules.RequestRetries)
+                Optional argument.  The request's budget of re-sends to one
+                server, and whether a second copy of it is harmless.  Default
+                is None:  the connection's `max_retries`, and a request that
+                is not sent again once its outcome is unknown.
 
         Returns:
             The decoded response object by itself if `return_raw_response_too`
@@ -10186,33 +10557,40 @@ class GPUdb(object):
             timeout = self.__request_timeout( timeout )
 
         try:
-            # Send the POST request
-            response = session.post(full_url, headers=headers, data=body_data, timeout=timeout)
+            # Send the request, and send it again to this server where the
+            # retry rules allow; a quick check is a probe, sent once
+            (response, response_data,
+             reply, reply_message) = self.__send_with_retries(
+                     session, url, endpoint, headers, body_data, timeout, retries,
+                     lambda rsp, data: self.__message_of_binary_reply( rsp, data ),
+                     send_once = quick_check )
 
             # Get the response time header if available
             response_time = response.headers.get('x-request-time-secs')
 
-            # Check the HTTP status code and throw appropriate exceptions
             status_code = response.status_code
 
-            # Read the response data before throwing exceptions to release
-            # connections back into the pool
-            response_data = response.content
+            # An error reply that is not the caller's to handle:  fail over,
+            # or report an authorization failure or a missing endpoint
+            self.__raise_for_reply( url, response, reply, reply_message )
 
-            if status_code in (requests.codes.UNAUTHORIZED, requests.codes.FORBIDDEN):
-                msg = f"Unauthorized access: '{response.reason}'"
-                self.__log_debug(msg)
-                raise GPUdbUnauthorizedAccessException(msg)
-            elif status_code in self.__http_response_triggering_failover:
-                msg = (f"Could not connect to database at '{url.url}' due to status "
-                       f"code {status_code}: {response.reason}")
-                self.__log_debug(f"Throwing EXIT exception; {msg}")
-                raise GPUdbExitException(msg)
-            elif status_code == requests.codes.NOT_FOUND:
-                msg = (f"Endpoint not found ({url.url}) due to status "
-                       f"code {status_code}: {response.reason}")
-                self.__log_debug(f"Throwing EXIT exception; {msg}")
-                raise GPUdbExitException(msg)
+            # A rejection that is not this server's own reply -- a gateway's
+            # page, as text or in any other encoding, or no body at all --
+            # cannot be decoded, and is the caller's as any other rejection
+            # is:  another attempt, or another cluster, gives the same answer.
+            # The message probe above read the envelope where there was one,
+            # so an error reply without a message is not the server's.
+            if ( (reply is not None)
+                 and ( GPUdb.__is_text_reply( response ) or (not response_data)
+                       or (reply_message is None) ) ):
+                if not response_data:
+                    msg = (f"Server returned HTTP {status_code} ({response.reason}) "
+                           f"with no response body")
+                else:
+                    msg = (f"Cannot parse response from server: '{response.reason}'; "
+                           f"status code: {status_code}")
+                self.__log_debug(f"Throwing GPUdb exception; {msg}")
+                raise GPUdbException(msg)
 
             # Decode the response
             decoded_response = self.__read_datum_cext(response_schema,
@@ -10226,32 +10604,8 @@ class GPUdb(object):
             if self.__is_log_level_trace_enabled():
                 self.__log_trace(f"<Status|Message|Type>: <{status_code}|{message}|{response.headers.get('Content-Type')}>")
 
-            if status_code == requests.codes.BAD_REQUEST:
-                if message is not None and len(message) > 0:
-                    if C._DB_SHUTTING_DOWN_ERROR_MESSAGE in message:
-                        raise GPUdbExitException("Kinetica shutting down")
-                    elif C._DB_DRAINING_HAQ_ERROR_MESSAGE in message:
-                        raise GPUdbExitException("Draining HA message queue")
-
-            if status == "ERROR":
-                if (
-                        status_code == requests.codes.INTERNAL_SERVER_ERROR or  # HTTP_INTERNAL_ERROR
-                        status_code == requests.codes.GATEWAY_TIMEOUT or  # HTTP_GATEWAY_TIMEOUT
-                        C._DB_EXITING_ERROR_MESSAGE in message or
-                        C._DB_CONNECTION_REFUSED in message or
-                        C._DB_CONNECTION_RESET in message or
-                        C._DB_SYSTEM_LIMITED_ERROR_MESSAGE in message or
-                        C._DB_OFFLINE_ERROR_MESSAGE in message or
-                        C._DB_QUERY_PLANNER_DOWN_ERROR_MESSAGE in message
-                ):
-                    self.__log_debug("Throwing EXIT exception from " + url.url + "; response_code: " + str(status_code) + "; message: " + message)
-                    raise GPUdbExitException(message)
-                elif (
-                        status_code == requests.codes.BAD_GATEWAY or
-                        status_code == requests.codes.SERVICE_UNAVAILABLE
-                ):
-                    self.__log_debug("Throwing EXIT exception from " + url.url + "; response_code: " + str(status_code) + "; message: " + message)
-                    raise GPUdbExitException(message)
+            # Which error replies fail the request over was decided above,
+            # by __raise_for_reply():  an error that gets here is the caller's
 
             # Convert to AttrDict if requested
             if convert_to_attr_dict:
@@ -10268,11 +10622,9 @@ class GPUdb(object):
             # requests reports a failed certificate check as its own SSLError,
             # which is a ConnectionError and not an ssl.SSLError; caught here,
             # ahead of ConnectionError, so that it reaches the user with the
-            # hint below rather than being taken for a dead server
-            msg = f"Unable to execute SSL handshake with '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
-            final_msg = self.__SSL_ERROR_MESSAGE_TEMPLATE.format(msg)
-            self.__log_debug(final_msg)
-            raise GPUdbUnauthorizedAccessException(final_msg)
+            # hint below rather than being taken for a dead server; unless
+            # the server cut the handshake off, which is one
+            self.__raise_for_tls_failure( url, ex )
         except requests.ConnectionError as ex:
             msg = f"Error connecting to '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
             self.__log_debug(msg)
@@ -10285,6 +10637,19 @@ class GPUdb(object):
             msg = f"HTTP error occurred connecting to {url.url}: {GPUdbException.stringify_exception(ex)}"
             self.__log_debug(msg)
             raise GPUdbConnectionException(msg)
+        except requests.RequestException as ex:
+            # The connection lost while the reply was being read fails the
+            # request over.  Any other -- a redirect loop, an invalid header
+            # -- is not the server failing, and goes to the caller as a plain
+            # GPUdbException:  another cluster would meet the same error.
+            if _retry_rules.is_connection_failure( ex ):
+                msg = f"Error posting to '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
+                self.__log_debug(msg)
+                raise GPUdbConnectionException(msg)
+            msg = (f"Error reading response from {url.url} for endpoint {endpoint}: "
+                   f"{GPUdbException.stringify_exception(ex)}")
+            self.__log_debug(f"Throwing GPUdb exception; {msg}")
+            raise GPUdbException(msg)
         except GPUdbUnauthorizedAccessException:
             # Any permission related problem should get propagated
             raise
@@ -10314,6 +10679,7 @@ class GPUdb(object):
 
     def __submit_request_raw_json_without_body( self, url = None, endpoint = None,
                                   timeout = None,
+                                  retries = None,
                                   ):
         """Submits an HTTP POST request to the database with the given 'url' and
         'endpoint' query path and returns the response.
@@ -10335,6 +10701,12 @@ class GPUdb(object):
                 used for the timeout for the request connection (in seconds).
                 If not given, then the currently configured timeout for this
                 GPUdb object would be used instead.
+
+            retries (gpudb_retry_rules.RequestRetries)
+                Optional argument.  The request's budget of re-sends to one
+                server, and whether a second copy of it is harmless.  Default
+                is None:  the connection's `max_retries`, and a request that
+                is not sent again once its outcome is unknown.
 
         Returns:
             The full JSON (str) response returned by the server. The part
@@ -10387,49 +10759,28 @@ class GPUdb(object):
         full_url = f"{url.url}{endpoint}"
 
         try:
-            # Create client with appropriate timeout and verification settings
-            # Execute the request
-            response = self.__get_current_http_connection().post(full_url, headers=headers,
-                                                                 timeout=self.__request_timeout(timeout))
+            # Send the request, and send it again to this server where the
+            # retry rules allow
+            (response, response_data,
+             reply, reply_message) = self.__send_with_retries(
+                     self.__get_current_http_connection(), url, endpoint, headers, None,
+                     self.__request_timeout(timeout), retries,
+                     lambda rsp, data: GPUdb.__message_of_json_reply( data ) )
 
-            # Get response time if available
-            response_time = response.headers.get('x-request-time-secs')
-
-            # Check status code and raise appropriate exceptions
-            status_code = response.status_code
-            response_msg = response.reason
-
-            # Read the response data before throwing exceptions to release
-            # connections back into the pool
-            response_data = response.text
-
-            if status_code in (requests.codes.UNAUTHORIZED, requests.codes.FORBIDDEN):
-                msg = f"Unauthorized access: '{response_msg}'"
-                self.__log_debug(msg)
-                raise GPUdbUnauthorizedAccessException(msg)
-            elif status_code in self.__http_response_triggering_failover:
-                msg = f"Could not connect to database at '{url.url}' due to status code {status_code}: {response_msg}"
-                self.__log_debug(f"Throwing EXIT exception; {msg}")
-                raise GPUdbExitException(msg)
-            elif status_code == requests.codes.NOT_FOUND:  # NOT_FOUND
-                msg = f"Endpoint not found ({url.url}) due to status code {status_code}: {response_msg}"
-                self.__log_debug(f"Throwing GPUdb exception; {msg}")
-                raise GPUdbException(msg)
-            elif status_code == requests.codes.BAD_REQUEST:
-                self.__raise_if_json_response_triggers_failover( url, response_data )
+            # An error reply that is not the caller's to handle:  fail over,
+            # or report an authorization failure or a missing endpoint
+            self.__raise_for_reply( url, response, reply, reply_message )
 
             # Return the response content
-            return response_data
+            return response.text
 
         except (ssl.SSLError, requests.exceptions.SSLError) as ex:
             # requests reports a failed certificate check as its own SSLError,
             # which is a ConnectionError and not an ssl.SSLError; caught here,
             # ahead of ConnectionError, so that it reaches the user with the
-            # hint below rather than being taken for a dead server
-            msg = f"Unable to execute SSL handshake with '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
-            final_msg = self.__SSL_ERROR_MESSAGE_TEMPLATE.format(msg)
-            self.__log_debug(final_msg)
-            raise GPUdbUnauthorizedAccessException(final_msg)
+            # hint below rather than being taken for a dead server; unless
+            # the server cut the handshake off, which is one
+            self.__raise_for_tls_failure( url, ex )
         except requests.ConnectionError as ex:
             msg = f"Error connecting to '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
             self.__log_debug(msg)
@@ -10443,6 +10794,9 @@ class GPUdb(object):
             self.__log_debug(msg)
             raise GPUdbConnectionException(msg)
         except requests.RequestException as ex:
+            # Every such error fails this request over, whatever its cause;
+            # the paths that send a body tell a lost connection from an error
+            # of the client's own, and this one does not yet.
             msg = f"Error posting to '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
             self.__log_debug(msg)
             raise GPUdbConnectionException(msg)
@@ -10472,34 +10826,10 @@ class GPUdb(object):
     # end __submit_request_raw_json_without_body
 
 
-    def __raise_if_json_response_triggers_failover( self, url, response_data ):
-        """Raises a GPUdbExitException, which fails the request over, for an
-        HTTP 400 JSON response whose message says that the server is shutting
-        down, or that it is draining its HA queue, as a binary request
-        already did.  Such a response
-        used to be returned to the caller, to fail as an ordinary error.
-        """
-        try:
-            message = json.loads( response_data ).get( "message" )
-        except Exception:
-            return # not a JSON response; an ordinary error
-        if not isinstance( message, str ):
-            return
-
-        if C._DB_SHUTTING_DOWN_ERROR_MESSAGE in message:
-            exit_msg = "Kinetica shutting down"
-        elif C._DB_DRAINING_HAQ_ERROR_MESSAGE in message:
-            exit_msg = "Draining HA message queue"
-        else:
-            return
-        self.__log_debug( "Throwing EXIT exception from {}; message: {}".format( url.url, message ) )
-        raise GPUdbExitException( exit_msg )
-    # end __raise_if_json_response_triggers_failover
-
-
     def __submit_request_raw_json( self, url = None, endpoint = None,
                                   request_body = None,
                                   timeout = None,
+                                  retries = None,
                                   ):
         """Submits an HTTP POST request to the database with the given 'url' and
         'endpoint' query path and returns the response.
@@ -10524,6 +10854,12 @@ class GPUdb(object):
                 used for the timeout for the request connection (in seconds).
                 If not given, then the currently configured timeout for this
                 GPUdb object would be used instead.
+
+            retries (gpudb_retry_rules.RequestRetries)
+                Optional argument.  The request's budget of re-sends to one
+                server, and whether a second copy of it is harmless.  Default
+                is None:  the connection's `max_retries`, and a request that
+                is not sent again once its outcome is unknown.
 
         Returns:
             The full JSON (str) response returned by the server. The part
@@ -10585,47 +10921,28 @@ class GPUdb(object):
         full_url = f"{url.url}{endpoint}"
 
         try:
-            # Create a client with the appropriate timeout
-            # Send the POST request with the request body
-            response = self.__get_current_http_connection().post(full_url, headers=headers, data=request_body,
-                                                                 timeout=self.__request_timeout(timeout))
+            # Send the request, and send it again to this server where the
+            # retry rules allow
+            (response, response_data,
+             reply, reply_message) = self.__send_with_retries(
+                     self.__get_current_http_connection(), url, endpoint, headers, request_body,
+                     self.__request_timeout(timeout), retries,
+                     lambda rsp, data: GPUdb.__message_of_json_reply( data ) )
 
-            # Check the HTTP status code and throw appropriate exceptions
-            status_code = response.status_code
-
-            # Read the response data before throwing exceptions to release
-            # connections back into the pool
-            response_data = response.content.decode("UTF-8")
-
-            if status_code in (requests.codes.UNAUTHORIZED, requests.codes.FORBIDDEN):
-                msg = f"Unauthorized access: '{response.reason}'"
-                self.__log_debug(msg)
-                raise GPUdbUnauthorizedAccessException(msg)
-            elif status_code in self.__http_response_triggering_failover:
-                msg = (f"Could not connect to database at '{url.url}' due to status "
-                       f"code {status_code}: {response.reason}")
-                self.__log_debug(f"Throwing EXIT exception; {msg}")
-                raise GPUdbExitException(msg)
-            elif status_code == requests.codes.NOT_FOUND:  # NOT_FOUND
-                msg = (f"Endpoint not found ({url.url}) due to status "
-                       f"code {status_code}: {response.reason}")
-                self.__log_debug(f"Throwing GPUdb exception; {msg}")
-                raise GPUdbException(msg)
-            elif status_code == requests.codes.BAD_REQUEST:
-                self.__raise_if_json_response_triggers_failover( url, response_data )
+            # An error reply that is not the caller's to handle:  fail over,
+            # or report an authorization failure or a missing endpoint
+            self.__raise_for_reply( url, response, reply, reply_message )
 
             # Return the response as a UTF-8 string
-            return response_data
+            return response_data.decode("UTF-8")
 
         except (ssl.SSLError, requests.exceptions.SSLError) as ex:
             # requests reports a failed certificate check as its own SSLError,
             # which is a ConnectionError and not an ssl.SSLError; caught here,
             # ahead of ConnectionError, so that it reaches the user with the
-            # hint below rather than being taken for a dead server
-            msg = f"Unable to execute SSL handshake with '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
-            final_msg = self.__SSL_ERROR_MESSAGE_TEMPLATE.format(msg)
-            self.__log_debug(final_msg)
-            raise GPUdbUnauthorizedAccessException(final_msg)
+            # hint below rather than being taken for a dead server; unless
+            # the server cut the handshake off, which is one
+            self.__raise_for_tls_failure( url, ex )
         except requests.ConnectionError as ex:
             msg = f"Error connecting to '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
             self.__log_debug(msg)
@@ -10638,6 +10955,19 @@ class GPUdb(object):
             msg = f"HTTP error occurred connecting to {url.url}: {GPUdbException.stringify_exception(ex)}"
             self.__log_debug(msg)
             raise GPUdbConnectionException(msg)
+        except requests.RequestException as ex:
+            # The connection lost while the reply was being read fails the
+            # request over.  Any other -- a redirect loop, an invalid header
+            # -- is not the server failing, and goes to the caller as a plain
+            # GPUdbException:  another cluster would meet the same error.
+            if _retry_rules.is_connection_failure( ex ):
+                msg = f"Error posting to '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
+                self.__log_debug(msg)
+                raise GPUdbConnectionException(msg)
+            msg = (f"Error reading response from {url.url} for endpoint {endpoint}: "
+                   f"{GPUdbException.stringify_exception(ex)}")
+            self.__log_debug(f"Throwing GPUdb exception; {msg}")
+            raise GPUdbException(msg)
         except GPUdbUnauthorizedAccessException:
             # Any permission related problem should get propagated
             raise
@@ -10675,7 +11005,8 @@ class GPUdb(object):
                           response_schema = None,
                           convert_to_attr_dict    = False,
                           return_raw_response_too = False,
-                          quick_check = False ):
+                          quick_check = False,
+                          retries = None ):
         """Submits an arbitrary request to the database server and returns
         the response.  If a failover trigger is encountered, then either an
         HA failover occurs (if an HA ring has been set up), or in the case
@@ -10739,6 +11070,12 @@ class GPUdb(object):
                 Optional argument.  If True, use the fast HTTP session that
                 has no automatic retries.  Default is False.
 
+            retries (gpudb_retry_rules.RequestRetries)
+                Optional argument.  The request's budget of re-sends to one
+                server, and whether a second copy of it is harmless.  Default
+                is None:  the connection's `max_retries`, and a request that
+                is not sent again once its outcome is unknown.
+
         Returns:
             The decoded response object by itself if `return_raw_response_too`
             is False.  If that argument is True, then return a tuple where the
@@ -10797,6 +11134,7 @@ class GPUdb(object):
                                                   endpoint     = endpoint,
                                                   request_body = request_body,
                                                   timeout      = timeout,
+                                                  retries      = retries,
                                                   get_req_cext = get_req_cext,
                                                   get_rsp_cext = get_rsp_cext,
                                                   request_schema  = request_schema,
@@ -10828,7 +11166,8 @@ class GPUdb(object):
                                                   request_schema  = request_schema,
                                                   response_schema = response_schema,
                                                   convert_to_attr_dict    = convert_to_attr_dict,
-                                                  return_raw_response_too = return_raw_response_too )
+                                                  return_raw_response_too = return_raw_response_too,
+                                                  retries = retries )
 
                 return response
             except GPUdbUnauthorizedAccessException as ex:
@@ -10886,6 +11225,7 @@ class GPUdb(object):
     def __submit_request_json_without_body( self, endpoint,
                           url = None,
                           timeout = None,
+                          retries = None,
                           ):
         """Submits an HTTP POST request to the database with the given
         'endpoint' query path and returns the response.
@@ -10917,6 +11257,12 @@ class GPUdb(object):
                 used for the timeout for the request connection (in seconds).
                 If not given, then the currently configured timeout for this
                 GPUdb object would be used instead.
+
+            retries (gpudb_retry_rules.RequestRetries)
+                Optional argument.  The request's budget of re-sends to one
+                server, and whether a second copy of it is harmless.  Default
+                is None:  the connection's `max_retries`, and a request that
+                is not sent again once its outcome is unknown.
 
         Returns:
             The full JSON (str) response returned by the server. The part
@@ -10968,6 +11314,7 @@ class GPUdb(object):
             response = self.__submit_request_raw_json_without_body( url         = url,
                                                       endpoint     = endpoint,
                                                       timeout      = timeout,
+                                                      retries      = retries,
                                                     )
             return response
         # end if
@@ -10987,6 +11334,7 @@ class GPUdb(object):
                 response = self.__submit_request_json_without_body( endpoint,
                                                   url = url,
                                                   timeout = timeout,
+                                                  retries = retries,
                                                  )
 
                 return response
@@ -11047,6 +11395,7 @@ class GPUdb(object):
     def __submit_request_json( self, endpoint, request_body,
                           url = None,
                           timeout = None,
+                          retries = None,
                           ):
         """Submits an HTTP POST request to the database with the given
         'endpoint' query path and returns the response.
@@ -11082,6 +11431,12 @@ class GPUdb(object):
                 used for the timeout for the request connection (in seconds).
                 If not given, then the currently configured timeout for this
                 GPUdb object would be used instead.
+
+            retries (gpudb_retry_rules.RequestRetries)
+                Optional argument.  The request's budget of re-sends to one
+                server, and whether a second copy of it is harmless.  Default
+                is None:  the connection's `max_retries`, and a request that
+                is not sent again once its outcome is unknown.
 
         Returns:
             The full JSON (str) response returned by the server. The part
@@ -11143,6 +11498,7 @@ class GPUdb(object):
                                                       endpoint     = endpoint,
                                                       request_body = request_body,
                                                       timeout      = timeout,
+                                                      retries      = retries,
                                                     )
             return response
         # end if
@@ -11163,6 +11519,7 @@ class GPUdb(object):
                                                   request_body,
                                                   url = url,
                                                   timeout = timeout,
+                                                  retries = retries,
                                                  )
 
                 return response
@@ -11330,7 +11687,8 @@ class GPUdb(object):
         # object's database connection too, even when that database was
         # healthy.  A host manager failure now goes back to the caller.
         #
-        # Ordinary transport retries still apply, at the HTTP layer.
+        # The request is still sent again to this host manager where the retry
+        # rules allow.
         if url is None:
             url = self.get_hm_url( stringified = False )
         elif not isinstance( url, GPUdb.URL ):
@@ -11354,8 +11712,9 @@ class GPUdb(object):
     def __create_common_headers( self ):
         """Create the headers every request carries, whatever its kind: the
         user's custom headers, then the authorization and the HA synchronicity
-        mode, which they cannot override.  The session id and user agent are
-        the HTTP session's own defaults.
+        mode, which they cannot override.  The session id and the client
+        identification (X-Kinetica-Client), also protected, are the HTTP
+        session's own defaults.
 
         Built afresh for each request, so that a header added or removed since
         the last one is honored.  The custom headers used to be copied into the
@@ -12127,7 +12486,7 @@ class GPUdb(object):
     # end __read_datum
 
 
-    def __read_orig_datum_cext(self, SCHEMA, encoded_datum, encoding=None):
+    def __read_orig_datum_cext(self, SCHEMA, encoded_datum, encoding=None, log_failure=True):
         """
         Decode the binary or JSON encoded datum using the avro schema and return a dict.
 
@@ -12139,6 +12498,10 @@ class GPUdb(object):
             encoding
                 Type of avro encoding, either "BINARY" or "JSON";
                 None uses the encoding this class was initialized with.
+            log_failure
+                Whether to log the datum and the error when it cannot be
+                decoded.  False where the datum is being probed for what it
+                is, and a failure is an answer rather than a problem.
         """
         if encoding is None:
             encoding = self.encoding
@@ -12150,13 +12513,14 @@ class GPUdb(object):
                 data_str = json.loads( _Util.ensure_str(encoded_datum) )
                 return data_str
         except (Exception, RuntimeError) as ex:
-            self.__log_debug( "Encountered problem for encoded_datum: {}"
-                              "".format( encoded_datum ) )
             msg = ( "Unable to parse server response; "
                     "please check that the client and server "
                     "versions match.  Got error {}"
                     "".format( GPUdbException.stringify_exception( ex ) ) )
-            self.__log_debug( msg )
+            if log_failure:
+                self.__log_debug( "Encountered problem for encoded_datum: {}"
+                                  "".format( encoded_datum ) )
+                self.__log_debug( msg )
             raise GPUdbDecodingException ( msg )
     # end __read_orig_datum_cext
 
@@ -12215,9 +12579,11 @@ class GPUdb(object):
         if (out['status_info']['status'] == 'ERROR'):
             error_msg = out['status_info']['message']
 
-            if ( (C._DB_CONNECTION_REFUSED in error_msg)
-                 or (C._DB_CONNECTION_RESET in error_msg)
-                 or (C._DB_EXITING_ERROR_MESSAGE in error_msg)
+            # The server's own state, and nothing else.  A reply that merely
+            # mentions a refused or reset connection -- of a data source the
+            # request named, say -- is an ordinary error, and the caller's:
+            # another cluster would give the same answer.
+            if ( (C._DB_EXITING_ERROR_MESSAGE in error_msg)
                  or (C._DB_OFFLINE_ERROR_MESSAGE in error_msg)
                  or (C._DB_SYSTEM_LIMITED_ERROR_MESSAGE in error_msg) ):
                 msg = ( "Database returned failover triggering error: {}"
@@ -12996,11 +13362,20 @@ class GPUdb(object):
             # under SNAPPY, which used to fail before the request was sent
             headers = self.__create_common_headers()
             headers[C._HEADER_ACCEPT] = C._REQUEST_ENCODING_JSON
-            response = self.__get_current_http_connection().get(full_url, headers=headers,
-                                                                timeout=self.__request_timeout(self.timeout))
+            # Sent again to this server where the retry rules allow, as any
+            # caller's request is, and not after an unknown outcome:  a
+            # render can be costly to answer, and a second copy would double
+            # the work on a server that may have timed out from load.
+            # Whatever the last attempt was answered with is returned
+            ( response, response_data, _, _ ) = self.__send_with_retries(
+                    self.__get_current_http_connection(), url, wms_path, headers, None,
+                    self.__request_timeout(self.timeout),
+                    None,
+                    lambda rsp, data: None,
+                    method = "GET", full_url = full_url )
 
             # Save the response
-            result["data"] = response.content
+            result["data"] = response_data
 
             # Save ancillary information
             status_info["status"] = "OK"
@@ -13026,18 +13401,20 @@ class GPUdb(object):
         Given a URL, pings it and returns the response, or an empty string if
         it fails; there is no failover.
 
-        Given none, verifies that Kinetica is running at the current cluster,
-        failing over to the next cluster in the HA ring if it cannot be
-        reached, or answers with an HTTP status that fails a request over (as
-        a 503 from a stopped head rank behind httpd does), and returns its
-        response.  It raises a :class:`GPUdbException` once every cluster has
-        been tried, or failover is disabled, or if a cluster answers with
-        anything but "Kinetica is running!".
+        Given none -- which is deprecated, and will be removed soon; pass
+        :meth:`get_url` instead -- verifies that Kinetica is running at the
+        current cluster, failing over to the next cluster in the HA ring if
+        it cannot be reached, or answers with an HTTP status that fails a
+        request over (as a 503 from a stopped head rank behind httpd does),
+        and returns its response.  It raises a :class:`GPUdbException` once
+        every cluster has been tried, or failover is disabled, or if a
+        cluster answers with anything but "Kinetica is running!".
 
         Parameters:
             url (GPUdb.URL or str)
-                Optional argument.  The URL to ping; if not given, the current
-                cluster is pinged, with failover.
+                The URL to ping.  Leaving it out is deprecated: the current
+                cluster is then pinged, with failover, and a
+                ``DeprecationWarning`` is issued.
 
             timeout (int or float)
                 Optional argument.  The seconds to wait for a response from
@@ -13065,6 +13442,9 @@ class GPUdb(object):
             timeout = self.timeout
 
         if url is None:
+            warnings.warn( "GPUdb.ping() with no URL is deprecated and will be removed; "
+                           "use ping( get_url() ) to ping the current cluster",
+                           category = DeprecationWarning, stacklevel = 2 )
             return self.__ping_with_failover( timeout )
 
         # Validate the input arguments
@@ -13236,11 +13616,18 @@ class GPUdb(object):
             # under SNAPPY, which used to fail before the request was sent
             headers = self.__create_common_headers()
             headers[C._HEADER_ACCEPT] = C._REQUEST_ENCODING_JSON
-            response = self.__get_current_http_connection().get(full_url, headers=headers,
-                                                                timeout=self.__request_timeout(self.timeout))
+            # Sent again to this server where the retry rules allow, as any
+            # caller's request is, and not after an unknown outcome:  a debug
+            # dump can be costly to answer
+            ( response, response_data, _, _ ) = self.__send_with_retries(
+                    self.__get_current_http_connection(), url, debug_endpoint, headers, None,
+                    self.__request_timeout(self.timeout),
+                    None,
+                    lambda rsp, data: None,
+                    method = "GET", full_url = full_url )
 
             # Return the response content as bytes
-            return response.content
+            return response_data
 
         except Exception as ex:
             msg = f"Error getting debug information from {url.url}: {GPUdbException.stringify_exception(ex)}"
@@ -29719,8 +30106,9 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **distributed_joins** --
-                  If *true*, enables the use of distributed joins in servicing
-                  the given query.  Any query requiring a distributed join will
+                  [DEPRECATED--please use *distributed_operations* instead] If
+                  *true*, enables the use of distributed joins in servicing the
+                  given query.  Any query requiring a distributed join will
                   succeed, though hints can be used in the query to change the
                   distribution of the source data to allow the query to
                   succeed.
@@ -29732,11 +30120,28 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **distributed_operations** --
+                  Controls whether distributed operations (resharding,
+                  replication) can be used by the query planner to service the
+                  given query.
+
                   If *true*, enables the use of distributed operations in
-                  servicing the given query.  Any query requiring a distributed
-                  join will succeed, though hints can be used in the query to
-                  change the distribution of the source data to allow the query
-                  to succeed.
+                  servicing the given query. The planner may redistribute data
+                  among the cluster's ranks, either resharding it on the needed
+                  columns or replicating it, so that operations on data that is
+                  not already distributed compatibly can run.  This applies to
+                  joins between tables that are not sharded on their join
+                  columns, or that mix sharded and replicated tables, and to
+                  set operations (UNION, INTERSECT, EXCEPT) over inputs with
+                  differing distributions.  It also lets the planner shard
+                  intermediate results, such as aggregations on their grouping
+                  columns, to reduce the data that later steps of the query
+                  must move.
+
+                  If *false*, no data is redistributed, and any query requiring
+                  a distributed join or set operation will fail; hints can be
+                  used in the query to change the distribution of the source
+                  data to allow the query to succeed.  This option has no
+                  effect when the data being queried is in a single shard.
                   Allowed values are:
 
                   * true
@@ -30102,8 +30507,9 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **distributed_joins** --
-                  If *true*, enables the use of distributed joins in servicing
-                  the given query.  Any query requiring a distributed join will
+                  [DEPRECATED--please use *distributed_operations* instead] If
+                  *true*, enables the use of distributed joins in servicing the
+                  given query.  Any query requiring a distributed join will
                   succeed, though hints can be used in the query to change the
                   distribution of the source data to allow the query to
                   succeed.
@@ -30115,11 +30521,28 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **distributed_operations** --
+                  Controls whether distributed operations (resharding,
+                  replication) can be used by the query planner to service the
+                  given query.
+
                   If *true*, enables the use of distributed operations in
-                  servicing the given query.  Any query requiring a distributed
-                  join will succeed, though hints can be used in the query to
-                  change the distribution of the source data to allow the query
-                  to succeed.
+                  servicing the given query. The planner may redistribute data
+                  among the cluster's ranks, either resharding it on the needed
+                  columns or replicating it, so that operations on data that is
+                  not already distributed compatibly can run.  This applies to
+                  joins between tables that are not sharded on their join
+                  columns, or that mix sharded and replicated tables, and to
+                  set operations (UNION, INTERSECT, EXCEPT) over inputs with
+                  differing distributions.  It also lets the planner shard
+                  intermediate results, such as aggregations on their grouping
+                  columns, to reduce the data that later steps of the query
+                  must move.
+
+                  If *false*, no data is redistributed, and any query requiring
+                  a distributed join or set operation will fail; hints can be
+                  used in the query to change the distribution of the source
+                  data to allow the query to succeed.  This option has no
+                  effect when the data being queried is in a single shard.
                   Allowed values are:
 
                   * true
@@ -45364,8 +45787,11 @@ class GPUdbTable( object ):
         # -----------------------------------------------------------------------
         try:
             if not self.options._create_temp_table:
-                # Does a table with the same name exist already?
-                has_table_rsp = self.db.has_table( self.qualified_name )
+                # Does a table with the same name exist already?  The
+                # client's own read:  sent again after a failure that leaves
+                # its outcome unknown
+                with GPUdb._own_read():
+                    has_table_rsp = self.db.has_table( self.qualified_name )
                 if not has_table_rsp.is_ok( ):
                     # There was a problem checking for the table
                     raise GPUdbException( "Problem checking existence of the table: " + _Util.get_error_msg( has_table_rsp ) )
@@ -45379,8 +45805,10 @@ class GPUdbTable( object ):
             # Do different things based on whether the table already exists
             if table_exists:
                 # Check that the given type agrees with the existing table's type, if any given
-                show_table_rsp = self.db.show_table( self.qualified_name,
-                                                     options = {"show_children": "false"} )
+                # The client's own read:  sent again after a failure that leaves its outcome unknown
+                with GPUdb._own_read():
+                    show_table_rsp = self.db.show_table( self.qualified_name,
+                                                         options = {"show_children": "false"} )
                 if not _Util.is_ok( show_table_rsp ): # problem creating the table
                     raise GPUdbException( "Problem creating the table: " + _Util.get_error_msg( show_table_rsp ) )
 
@@ -45570,8 +45998,10 @@ class GPUdbTable( object ):
         if self._is_read_only:
             # Get the count, if not known
             if (self._count is None):
-                show_table_rsp = self.db.show_table( self.qualified_name,
-                                                     options = {"get_sizes": "true"} )
+                # The client's own read:  sent again after a failure that leaves its outcome unknown
+                with GPUdb._own_read():
+                    show_table_rsp = self.db.show_table( self.qualified_name,
+                                                         options = {"get_sizes": "true"} )
                 if not show_table_rsp.is_ok():
                     raise GPUdbException( "Problem getting table size: '{}'"
                                           "".format( show_table_rsp.get_error_msg() ) )
@@ -45582,7 +46012,9 @@ class GPUdbTable( object ):
         # end if read only table
 
         # Not a read-only table; get the current size
-        show_table_rsp = self.db.show_table( self.qualified_name, options = {"get_sizes": "true"} )
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            show_table_rsp = self.db.show_table( self.qualified_name, options = {"get_sizes": "true"} )
         if not show_table_rsp.is_ok():
             raise GPUdbException( "Problem getting table size: '{}'"
                                   "".format( show_table_rsp.get_error_msg() ) )
@@ -45816,7 +46248,9 @@ class GPUdbTable( object ):
         """
         self.__log_debug( "Fetching table information to update type for {}"
                           "".format( self.qualified_name ) )
-        show_table_rsp = self.db.show_table( self.qualified_name )
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            show_table_rsp = self.db.show_table( self.qualified_name )
         if not show_table_rsp.is_ok():
             # First check that whether table still exists
             if not self.exists():
@@ -46035,7 +46469,9 @@ class GPUdbTable( object ):
             exists in the database.
         """
 
-        response = self.db.has_table( self.qualified_name, options = options )
+        # The client's own read:  sent again after a failure that leaves its outcome unknown
+        with GPUdb._own_read():
+            response = self.db.has_table( self.qualified_name, options = options )
         if not _Util.is_ok( response ):
             raise GPUdbException( _Util.get_error_msg( response ) )
 

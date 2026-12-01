@@ -316,8 +316,11 @@ class GPUdbTableMonitor(object):
                     and isinstance(table_name, str)
                     and len(table_name.strip()) > 0):
                 try:
-                    has_table_response = db.has_table(table_name,
-                                                      options={})
+                    # The client's own read:  sent again after a failure
+                    # that leaves its outcome unknown
+                    with GPUdb._own_read():
+                        has_table_response = db.has_table(table_name,
+                                                          options={})
                     if has_table_response.is_ok:
                         table_name_value_correct = has_table_response[
                             "table_exists"]
@@ -1336,9 +1339,11 @@ class _BaseTask(threading.Thread):
         table_monitor_created = False
 
         try:
-            # Check whether the table is still valid
-            table_exists = self.db.has_table(self.table_name, options={})[
-                'table_exists']
+            # Check whether the table is still valid; the client's own read,
+            # sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                table_exists = self.db.has_table(self.table_name, options={})[
+                    'table_exists']
 
             current_full_url = self.full_url
 
@@ -1429,8 +1434,10 @@ class _BaseTask(threading.Thread):
 
         """
         try:
-            show_table_response = self.db.show_table(
-                table_name=self.table_name, options={})
+            # The client's own read:  sent again after a failure that leaves its outcome unknown
+            with GPUdb._own_read():
+                show_table_response = self.db.show_table(
+                    table_name=self.table_name, options={})
             # Retrieve the latest schema
             latest_type_schema = show_table_response['type_schemas'][0]
             # Retrieve the latest type_id
