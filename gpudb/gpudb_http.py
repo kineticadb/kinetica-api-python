@@ -1,6 +1,6 @@
 # ---------------------------------------------------------------------------
-# gpudb_http.py - HTTP transport settings for the GPUdb client, as the Java
-# API's connection manager applies them.
+# gpudb_http.py - HTTP transport settings for the GPUdb client:  TCP
+# keep-alive, and no reuse of a connection that has been idle too long.
 #
 # Copyright (c) 2026 Kinetica DB Inc.
 # ---------------------------------------------------------------------------
@@ -9,8 +9,7 @@ and pooled connections that are not reused once they have been idle too long.
 
 ``requests`` keeps a pool of connections per host (through ``urllib3``), which
 already checks that a pooled connection has not been closed by the server
-before reusing it.  What it does not do, and the Java API's connection manager
-does, is:
+before reusing it.  What it does not do, and this module adds, is:
 
 * turn TCP keep-alive on, so that a long-running request behind a NAT, a
   firewall or a load balancer is not silently dropped as idle; and
@@ -27,8 +26,9 @@ from urllib3.connection import HTTPConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 
-# A pooled connection idle for longer than this is not reused, as the Java API
-# evicts idle connections after 100 seconds
+# A pooled connection idle for longer than this is not reused:  a NAT, a
+# firewall or a load balancer drops an idle connection after a time of its
+# own, often a few minutes, without telling the client
 IDLE_CONNECTION_EVICTION_SECONDS = 100
 
 
@@ -37,7 +37,7 @@ def keep_alive_socket_options( keep_alive, idle = 0, interval = 0, count = 0 ):
     keep-alive if `keep_alive`, with the idle time before the first probe, the
     time between probes and the number of probes before giving up -- each only
     where given (not 0), and where the platform supports it; otherwise the
-    operating system's default applies, as in Java.
+    operating system's default applies.
     """
     options = list( HTTPConnection.default_socket_options )
     if not keep_alive:
@@ -120,11 +120,11 @@ class TransportAdapter( HTTPAdapter ):
 def request_timeout( connect_timeout, read_timeout ):
     """The (connect, read) timeout of a request, as requests takes it.
 
-    The connect timeout -- the server connection timeout, in Java too -- is
+    The connect timeout -- the server connection timeout of the options -- is
     never longer than the read timeout, where one is set, so that a request is
     not allowed longer to connect than the caller allowed it in all; 0 means
-    no limit on connecting, as in Java.  The read timeout is the caller's, None
-    for no limit.
+    no limit on connecting.  The read timeout is the caller's, None for no
+    limit.
     """
     connect = connect_timeout if connect_timeout else None
     if (read_timeout is not None) and ((connect is None) or (read_timeout < connect)):

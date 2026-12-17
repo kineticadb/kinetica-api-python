@@ -913,6 +913,9 @@ class _Util(object):
                 column_value = [float(num) if isinstance(num, int) else num for num in column_value]
             if all(isinstance(e, float) for e in column_value):
                 dims = column.vector_dimension
+                if (dims is None) or (dims < 0):
+                    # No dimension stated for the column:  the value's own
+                    dims = len(column_value)
                 # pack as bytes: little-endian float32s, as the server reads them
                 converted_column_value = struct.pack("<%sf" % dims, *column_value)
         else:
@@ -959,6 +962,9 @@ class _Util(object):
         elif column.is_vector():
             if isinstance(column_value, bytes):
                 dims = column.vector_dimension
+                if (dims is None) or (dims < 0):
+                    # No dimension stated for the column:  the value's own
+                    dims = len(column_value) // 4
                 # Little-endian float32s, as the server stores a vector
                 converted_column_value = list(struct.unpack("<%sf" % dims, column_value))
 
@@ -1572,6 +1578,14 @@ class GPUdbColumnProperty(object):
     Internally, it is stored as a 128-bit integer.
     """
 
+    HASH = "hash"
+    """str: Valid only for 'string' columns.  It represents a 128-bit hash,
+    such as the result of ki_hash().  Values are written as exactly 32 hex
+    digits, most significant byte first, with no prefix; in an expression a
+    hash is written as 0x followed by the 32 hex digits.  Internally, it is
+    stored as 16 bytes.
+    """
+
     DECIMAL = "decimal"
     """str: Valid only for 'string' columns.  It represents a SQL type
     NUMERIC(19, 4) data type.  There can be up to 15 digits before the decimal
@@ -1804,6 +1818,11 @@ class GPUdbRecordColumn(object):
     DEFAULT_DECIMAL_MIN = -922337203685477.5808
     DEFAULT_DECIMAL_MAX = 922337203685477.5807
 
+    # The column properties that equality disregards, for a column and for a
+    # record type alike:  two columns that differ only in these are equal
+    _PROPERTIES_DISREGARDED_IN_EQUALITY = ( GPUdbColumnProperty.TEXT_SEARCH,
+                                            GPUdbColumnProperty.DATA )
+
     class _ColumnType(object):
         """A class acting as an enum for the data types allowed for a column."""
         INT    = "int"
@@ -1813,6 +1832,86 @@ class GPUdbRecordColumn(object):
         STRING = "string"
         BYTES  = "bytes"
     # end class _ColumnType
+
+
+    class _ColumnSubtype(object):
+        """A class acting as an enum for the subtypes of a column:  the
+        column properties that refine its data type.  A column has at most one
+        subtype; see :attr:`GPUdbRecordColumn.column_subtype`.
+        """
+        BOOLEAN   = GPUdbColumnProperty.BOOLEAN
+        INT8      = GPUdbColumnProperty.INT8
+        INT16     = GPUdbColumnProperty.INT16
+        TIMESTAMP = GPUdbColumnProperty.TIMESTAMP
+        DATE      = GPUdbColumnProperty.DATE
+        TIME      = GPUdbColumnProperty.TIME
+        DATETIME  = GPUdbColumnProperty.DATETIME
+        CHAR1     = GPUdbColumnProperty.CHAR1
+        CHAR2     = GPUdbColumnProperty.CHAR2
+        CHAR4     = GPUdbColumnProperty.CHAR4
+        CHAR8     = GPUdbColumnProperty.CHAR8
+        CHAR16    = GPUdbColumnProperty.CHAR16
+        CHAR32    = GPUdbColumnProperty.CHAR32
+        CHAR64    = GPUdbColumnProperty.CHAR64
+        CHAR128   = GPUdbColumnProperty.CHAR128
+        CHAR256   = GPUdbColumnProperty.CHAR256
+        IPV4      = GPUdbColumnProperty.IPV4
+        JSON      = GPUdbColumnProperty.JSON
+        ULONG     = GPUdbColumnProperty.ULONG
+        UUID      = GPUdbColumnProperty.UUID
+        WKT       = GPUdbColumnProperty.WKT
+        WKB       = "wkb"
+        ARRAY     = GPUdbColumnProperty.ARRAY
+        VECTOR    = GPUdbColumnProperty.VECTOR
+        DECIMAL   = GPUdbColumnProperty.DECIMAL
+
+        # The subtypes given by a property of exactly that name, in the order
+        # they are looked for:  the first one a column has is its subtype
+        _EXACT = ( BOOLEAN, INT8, INT16, TIMESTAMP, DATE, TIME, DATETIME,
+                   CHAR1, CHAR2, CHAR4, CHAR8, CHAR16, CHAR32, CHAR64,
+                   CHAR128, CHAR256, IPV4, JSON, ULONG, UUID )
+
+        # The subtypes given by a property that starts with the name and
+        # carries arguments, such as array(int), vector(3) or decimal(10,2)
+        _PREFIXED = ( ARRAY, VECTOR, DECIMAL )
+
+        @staticmethod
+        def resolve( column_type, properties ):
+            """Work out the one subtype of a column.
+
+            Parameters:
+                column_type (str)
+                    The column's data type.
+                properties (list of str)
+                    The column's properties, in lower case, in the order they
+                    were given.
+
+            Returns:
+                The subtype; None for a column with no subtype.  The exact names
+                are looked for first, in a set order, then ``wkt`` -- WKT on
+                a string column, WKB on a bytes column -- then the first
+                property that starts with array, vector or decimal.
+            """
+            subtype = GPUdbRecordColumn._ColumnSubtype
+            for name in subtype._EXACT:
+                if name in properties:
+                    return name
+
+            if subtype.WKT in properties:
+                if column_type == GPUdbRecordColumn._ColumnType.STRING:
+                    return subtype.WKT
+                if column_type == GPUdbRecordColumn._ColumnType.BYTES:
+                    return subtype.WKB
+                return None
+
+            for prop in properties:
+                for name in subtype._PREFIXED:
+                    if prop.startswith( name ):
+                        return name
+
+            return None
+        # end resolve
+    # end class _ColumnSubtype
 
 
     # The allowed data types
@@ -1906,6 +2005,7 @@ class GPUdbRecordColumn(object):
         self._vector_dimension = None
         self._precision = None
         self._scale = None
+        self._column_subtype = None
 
         # Normalize, extract flags, and collect properties in a single pass
         self.__init_column_properties(column_properties, is_nullable)
@@ -1938,7 +2038,7 @@ class GPUdbRecordColumn(object):
             elif prop_lower.startswith(GPUdbColumnProperty.ARRAY):
                 self._is_array = True
                 self._array_type = GPUdbRecordColumn.__get_array_type(prop_lower)
-            elif prop_lower.startswith(GPUdbColumnProperty.JSON):
+            elif prop_lower == GPUdbColumnProperty.JSON:
                 self._is_json = True
             elif prop_lower.startswith(GPUdbColumnProperty.VECTOR):
                 self._is_vector = True
@@ -1955,8 +2055,15 @@ class GPUdbRecordColumn(object):
         if is_nullable and not has_nullable:
             normalized_properties.append(GPUdbColumnProperty.NULLABLE)
 
-        # Sort and save the column properties
-        self._column_properties = sorted(normalized_properties, key = lambda x : str(x[0]))
+        # The one subtype of the column, taken from the properties in the order
+        # they were given
+        self._column_subtype = \
+            GPUdbRecordColumn._ColumnSubtype.resolve( self._column_type, normalized_properties )
+
+        # Sort and save the column properties, by the whole property, so that
+        # the order they were given in does not decide whether two columns
+        # compare equal
+        self._column_properties = sorted(normalized_properties)
 
     # End __init_column_properties
 
@@ -1996,6 +2103,27 @@ class GPUdbRecordColumn(object):
 
 
     @property
+    def column_subtype(self): # read-only column_subtype
+        """The subtype of the column:  the property that refines its data
+        type, without its arguments.  One of ``boolean``, ``int8``, ``int16``,
+        ``timestamp``, ``date``, ``time``, ``datetime``, ``char1`` to
+        ``char256``, ``ipv4``, ``json``, ``ulong``, ``uuid``, ``wkt`` (on a
+        string column), ``wkb`` (a bytes column with the ``wkt`` property),
+        ``array``, ``vector`` or ``decimal``; None for a column with no
+        subtype.
+
+        A column has one subtype.  Where its properties name several, the
+        subtype is the first of them in the order above, whatever order the
+        properties were given in; among ``array``, ``vector`` and ``decimal``
+        it is the one given first.  The size of a subtype that has one is
+        read from :attr:`precision` and :attr:`scale`, :attr:`array_type` and
+        :attr:`vector_dimension`.
+        """
+        return self._column_subtype
+    # end column_subtype
+
+
+    @property
     def is_nullable(self):  # read-only is_nullable
         """The nullability of the column."""
         return self._is_nullable
@@ -2031,16 +2159,28 @@ class GPUdbRecordColumn(object):
 
     @property
     def array_type(self):
+        """The element type of an array column; None for a column that is
+        not an array, and for one whose ``array`` property states no type.
+        """
         return self._array_type
 
     @property
     def vector_dimension(self):
+        """The dimension of a vector column; None for a column that is not
+        a vector, and -1 for one whose ``vector`` property states none.
+        """
         return self._vector_dimension
 
     def is_array(self):
         return self._is_array
 
     def all_numeric_array_types(self):
+        """Deprecated.  The numeric data types an array column can hold:
+        int, long, float and double, whatever column it is asked of.
+        """
+        warnings.warn( "GPUdbRecordColumn.all_numeric_array_types() is deprecated"
+                       " and will be removed",
+                       category = DeprecationWarning, stacklevel = 2 )
         return [GPUdbRecordColumn._ColumnType.INT,
                 GPUdbRecordColumn._ColumnType.LONG,
                 GPUdbRecordColumn._ColumnType.FLOAT,
@@ -2048,8 +2188,15 @@ class GPUdbRecordColumn(object):
 
     @staticmethod
     def __get_array_type(prop: str):
-        open_index = prop.index("(")
-        close_index = prop.rindex(")")
+        # The property with no argument, ``array``, is an array column whose
+        # element type is not stated:  None
+        open_index = prop.find("(")
+        close_index = prop.rfind(")")
+        if (open_index != -1) and (close_index < open_index):
+            # An argument begun and not ended is not the property with no
+            # argument; a ValueError, as it always was, that now says what
+            raise ValueError( "Column property '{}' has an opening parenthesis "
+                              "with no closing one after it".format( prop ) )
         if 0 < open_index < close_index:
             sub_type = prop[open_index+1:close_index].lower()
             if sub_type.startswith(GPUdbRecordColumn._ColumnType.INT):
@@ -2080,9 +2227,16 @@ class GPUdbRecordColumn(object):
 
     @staticmethod
     def __get_vector_dimensions(prop: str):
+        # The property with no argument, ``vector``, is a vector column
+        # whose dimension is not stated:  -1
         dimensions: int = -1
-        open_index = prop.index("(")
-        close_index = prop.rindex(")")
+        open_index = prop.find("(")
+        close_index = prop.rfind(")")
+        if (open_index != -1) and (close_index < open_index):
+            # An argument begun and not ended is not the property with no
+            # argument; a ValueError, as it always was, that now says what
+            raise ValueError( "Column property '{}' has an opening parenthesis "
+                              "with no closing one after it".format( prop ) )
         if 0 < open_index < close_index:
             dimensions = int(prop[open_index+1:close_index])
         return dimensions
@@ -2100,7 +2254,7 @@ class GPUdbRecordColumn(object):
 
             # The column properties are tricky; need to disregard
             # 'data' and 'text_search'
-            disregarded_props = [ GPUdbColumnProperty.TEXT_SEARCH, GPUdbColumnProperty.DATA ]
+            disregarded_props = GPUdbRecordColumn._PROPERTIES_DISREGARDED_IN_EQUALITY
             LHS_column_properties = [ prop for prop in self._column_properties \
                                       if prop not in disregarded_props ]
             RHS_column_properties = [ prop for prop in other.column_properties \
@@ -2112,6 +2266,19 @@ class GPUdbRecordColumn(object):
         else:
             return False
     # end __eq__
+
+
+    def __hash__(self):
+        # Over what __eq__ compares, so that equal columns hash alike:  the
+        # name, the type, the nullability and the properties that __eq__ does
+        # not disregard
+        disregarded_props = GPUdbRecordColumn._PROPERTIES_DISREGARDED_IN_EQUALITY
+        return hash( ( self._name,
+                       self._column_type,
+                       self._is_nullable,
+                       tuple( prop for prop in self._column_properties
+                              if prop not in disregarded_props ) ) )
+    # end __hash__
 
 
     def __ne__(self, other):
@@ -2238,7 +2405,7 @@ class GPUdbRecordType(object):
 
             # Extract the column's properties, if any
             if col.column_properties:
-                self._column_properties[ col.name ] = sorted( col.column_properties, key = lambda x : str(x[0]) )
+                self._column_properties[ col.name ] = sorted( col.column_properties )
             # done handling column props
 
             # Create the field for the schema string
@@ -2566,7 +2733,7 @@ class GPUdbRecordType(object):
                 return False
 
             # Now compare the properties (need to disregard 'data' and 'text_search')
-            disregarded_props = [ GPUdbColumnProperty.TEXT_SEARCH, GPUdbColumnProperty.DATA ]
+            disregarded_props = GPUdbRecordColumn._PROPERTIES_DISREGARDED_IN_EQUALITY
 
             # Get the sanitized column properties
             lhs_col_props = {}
@@ -3793,15 +3960,27 @@ class _FailbackPollerService:
         self.logger.parent = db.log
         self.logger.addFilter(_CallerPrefix("[FailbackPollerService::{filename}::{lineno}::{funcName}] "))
 
-        self.db: GPUdb = db
-        self.primary_url = self.db.get_primary_url()
+        # The client by weak reference:  the poller's thread runs the
+        # poller's own method, so a poller that held its client would keep a
+        # client the application has dropped alive, and polling, for as long
+        # as its primary stayed down; the client's teardown, which stops the
+        # poller, could never run
+        self._db_ref = weakref.ref( db )
+        self.primary_url = db.get_primary_url()
         self.polling_interval = options.polling_interval
         self.poller_thread = None
         self.is_running = False
         self.lock = threading.Lock()
 
+    @property
+    def db(self):
+        """The client this poller fails back; None once the application has
+        dropped it and it has been reclaimed.
+        """
+        return self._db_ref()
+
     def start(self):
-        self.db.log_debug(f"Primary URL is {self.primary_url}")
+        self.logger.debug(f"Primary URL is {self.primary_url}")
         with self.lock:
             if self.is_running:
                 # Normal lifecycle event (e.g. the client failing over again
@@ -3820,18 +3999,34 @@ class _FailbackPollerService:
         time.sleep(self.DEFAULT_START_DELAY)
         while self.is_running:
             try:
+                # Checked without keeping the client:  nothing here may hold
+                # it across the sleep below
+                if self.db is None:
+                    self.logger.debug("The client is gone; stopping the poller.")
+                    self.stop()
+                    break
                 self.logger.debug("Polling...")
                 if self._poll():
                     self._reset_cluster_pointers()
                     self.stop()  # Stop if polling operation is successful
                     break
-                time.sleep(self.polling_interval)
             except Exception as e:
                 self._handle_exception(e)
 
+            # The interval follows every poll that did not fail back, one
+            # that raised included:  a poll that keeps raising would otherwise
+            # run again at once, for as long as the client is failed over
+            if self.is_running:
+                time.sleep(self.polling_interval)
+
     def _poll(self):
+        # Held for this one poll only
+        db = self.db
+        if db is None:
+            return False
+
         kinetica_running = False
-        kinetica_running = self.db.is_kinetica_running(self.primary_url)
+        kinetica_running = db.is_kinetica_running(self.primary_url)
         self.logger.debug(f"'is_kinetica_running' called with {self.primary_url}")
 
         if kinetica_running:
@@ -3839,17 +4034,21 @@ class _FailbackPollerService:
                 options = GPUdb.Options()
                 options.disable_failover = True
                 options.disable_auto_discovery = True
-                options.username = self.db.username
-                options.password = self.db.password
-                options.skip_ssl_cert_verification = self.db.skip_ssl_cert_verification
+                options.username = db.username
+                options.password = db.password
+                options.skip_ssl_cert_verification = db.skip_ssl_cert_verification
                 # The client's own credentials and trust, whichever it has:
                 # a client that authenticates with a token, or trusts its
                 # servers by a trust store, could not otherwise reach its
                 # primary here, and would never fail back
-                options.oauth_token = self.db.options.oauth_token
-                options.trust_store_file_path = self.db.options.trust_store_file_path
+                options.oauth_token = db.options.oauth_token
+                options.trust_store_file_path = db.options.trust_store_file_path
+                # And the headers the client sends with every request, as they
+                # stand now:  a primary reached only through a proxy that asks
+                # for one would otherwise refuse the poller for good
+                options.http_headers = self._client_http_headers( db )
                 # The primary gets the chance the client's own cluster gets
-                options.max_retries = self.db.max_retries
+                options.max_retries = db.max_retries
 
                 # Reset running flag for HA queue draining check
                 kinetica_running = False
@@ -3891,26 +4090,49 @@ class _FailbackPollerService:
                                                 self.logger.info(f"Failback to primary cluster at [{self.primary_url}] succeeded")
                                                 kinetica_running = True
                                         except Exception as ex:
-                                            self.logger.warning(f"Kinetica running on primary cluster at [{self.primary_url}], but query check failed: [{ex.message}]")
+                                            self.logger.warning(f"Kinetica running on primary cluster at [{self.primary_url}], but query check failed: [{ex}]")
                                 else:
                                     self.logger.warning(f"HA drained status not found in HA status map [{ha_status_map.keys()}] for URL: [{self.primary_url}]")
                             except Exception as ex:
-                                self.logger.warning(f"Could not parse system status block [{ha_status_map_str}] for URL [{self.primary_url}]: {ex.message}")
+                                self.logger.warning(f"Could not parse system status block [{ha_status_map_str}] for URL [{self.primary_url}]: {ex}")
                         else:
                             self.logger.warning(f"HA status not found in system status map [{status_map.keys()}] for URL: [{self.primary_url}]")
                     else:
                         self.logger.debug(f"Could not connect to Kinetica at [{self.primary_url}]")
 
             except GPUdbException as e:
-                self.logger.debug(f"Could not connect to Kinetica at [{self.primary_url}] - error: {e.message}")
+                self.logger.debug(f"Could not connect to Kinetica at [{self.primary_url}] - error: {e}")
 
         else:
             self.logger.debug(f"Kinetica is not running at URL: [{self.primary_url}]")
 
         return kinetica_running
 
+    def _client_http_headers(self, db):
+        """The custom HTTP headers of the client, as options take them.  The
+        client takes a name or a value given as bytes, and sends it; options
+        take strings alone, so bytes are handed over as the string that is
+        sent as the same bytes.  A header that cannot be handed over is left
+        out, with a warning, and the poll goes on without it.
+        """
+        headers = {}
+        for name, value in db.get_http_headers().items():
+            if isinstance( name, bytes ):
+                name = name.decode( "latin-1" )
+            if isinstance( value, bytes ):
+                value = value.decode( "latin-1" )
+            if isinstance( name, str ) and isinstance( value, str ) \
+               and (name not in GPUdb._protected_headers):
+                headers[ name ] = value
+            else:
+                self.logger.warning( f"The check of the primary cluster at [{self.primary_url}] is made without "
+                                     f"the HTTP header [{name}]: its name and value must be strings" )
+        return headers
+
     def _reset_cluster_pointers(self):
-        self.db._fail_back_to_primary_cluster()
+        db = self.db
+        if db is not None:
+            db._fail_back_to_primary_cluster()
 
     def _handle_exception(self, e):
         self.logger.debug(f"Warning: Exception during polling: {e}")
@@ -4414,26 +4636,20 @@ class GPUdb(object):
 
         @property
         def cluster_reconnect_count(self):
-            """Gets the number of times the API tries to reconnect to the
-            same cluster (when a failover event has been triggered),
-            before actually failing over to any available backup
-            cluster.  Does not apply when only a single cluster is
-            available.
+            """Deprecated, and has no effect:  always 1.
 
-            This method is now deprecated.
+            The client does not reconnect to a cluster a set number of times
+            before failing over.  A request that fails is sent again to the
+            same server as the retry rules allow, and then fails over to the
+            next cluster of the HA ring.
             """
             return 1
 
         @cluster_reconnect_count.setter
         def cluster_reconnect_count(self, value):
-            """Sets the number of times the API tries to reconnect to the
-            same cluster (when a failover event has been triggered),
-            before actually failing over to any available backup
-            cluster.  Does not apply when only a single cluster is
-            available.  Must be an integer value greater than or equal to zero.
-            The default is 1.
-
-            This method is now deprecated.
+            """Deprecated, and has no effect:  the value is checked, an
+            integer greater than or equal to zero, and then ignored.  See the
+            getter.
             """
             try:
                 value = int( value )
@@ -4611,17 +4827,8 @@ class GPUdb(object):
         def hostname_regex(self):
             """The regex, compiled, that selects among the addresses the
             server advertises for each of its ranks, the head rank's
-            included; None, the default, keeps every address.  See the
-            setter for how it is matched.
-            """
-            return self.__hostname_regex
-
-
-        @hostname_regex.setter
-        def hostname_regex(self, value):
-            """Sets the regex that selects among the addresses the server
-            advertises for each of its ranks, the head rank's included, when
-            they are discovered.
+            included, and for the clusters of its HA ring; None, the default,
+            keeps every address.  Set as a string or a compiled pattern.
 
             It is matched against the host part of an address only -- never
             the scheme, the port or the path -- as a prefix match: anchored
@@ -4630,13 +4837,21 @@ class GPUdb(object):
             needs a trailing ``$``, as ``10\\.0\\.0\\.1`` also selects
             ``10.0.0.10``.  Every address of a rank whose host it matches is
             kept, in the server's order, and the first that answers is used.
-            Where it matches none of a cluster's advertised addresses, the
-            cluster is used through a URL given to the client that it does
-            match, without multi-head I/O; the connection fails only if it
-            matches none of those either.
 
-            One regex serves every cluster of the ring.  Given as a string or
-            a compiled pattern; None, the default, keeps every address.
+            It is never matched against a URL given to the client.  Where it
+            matches none of the addresses a cluster advertises for one of its
+            ranks, the cluster is used through the URL given, without
+            multi-head I/O, and a warning names the pattern.
+
+            One regex serves every cluster of the ring.
+            """
+            return self.__hostname_regex
+
+
+        @hostname_regex.setter
+        def hostname_regex(self, value):
+            """Sets the regex, from a string or a compiled pattern; None, the
+            default, keeps every address.  The getter says how it is matched.
             """
             if value is None:
                 self.__hostname_regex = value
@@ -4781,11 +4996,21 @@ class GPUdb(object):
             to a non-zero value, and the first attempt failed, then
             the API will wait (sleep) for a certain amount of time and
             try again.  Upon consecutive failures, the sleep amount
-            will be doubled.  So, before the first retry (i.e. the second
-            attempt), the API will sleep for one minute.  Before the second
-            retry, the API will sleep for two minutes, the next sleep interval
-            would be four minutes, and onward.  The timeout is checked before
-            each sleep, so connecting can take longer than the timeout.
+            will be doubled:  one minute before the first retry (i.e. the
+            second attempt), two minutes before the second, four before the
+            third, and onward.  No wait is longer than the time left before
+            the timeout, and once none is left no further attempt is made.
+            The attempt under way when the timeout runs out is not cut
+            short, and the checks described next follow it, so connecting
+            can still take longer than the timeout.
+
+            When the timeout runs out, the connection is made through the
+            user given URLs as they stand, without the discovery that
+            failed:  it starts on the first of them at which the database is
+            running and not draining, and is refused if there is none.  (With
+            fail-over disabled, it starts on the first URL without that
+            check.)  Multi-head operations are decided when they are first
+            used, from what that cluster then reports.
             """
             return self.__initial_connection_attempt_timeout
 
@@ -4802,11 +5027,21 @@ class GPUdb(object):
             to a non-zero value, and the first attempt failed, then
             the API will wait (sleep) for a certain amount of time and
             try again.  Upon consecutive failures, the sleep amount
-            will be doubled.  So, before the first retry (i.e. the second
-            attempt), the API will sleep for one minute.  Before the second
-            retry, the API will sleep for two minutes, the next sleep interval
-            would be four minutes, and onward.  The timeout is checked before
-            each sleep, so connecting can take longer than the timeout.
+            will be doubled:  one minute before the first retry (i.e. the
+            second attempt), two minutes before the second, four before the
+            third, and onward.  No wait is longer than the time left before
+            the timeout, and once none is left no further attempt is made.
+            The attempt under way when the timeout runs out is not cut
+            short, and the checks described next follow it, so connecting
+            can still take longer than the timeout.
+
+            When the timeout runs out, the connection is made through the
+            user given URLs as they stand, without the discovery that
+            failed:  it starts on the first of them at which the database is
+            running and not draining, and is refused if there is none.  (With
+            fail-over disabled, it starts on the first URL without that
+            check.)  Multi-head operations are decided when they are first
+            used, from what that cluster then reports.
             """
             try:
                 value = int( value )
@@ -5792,13 +6027,20 @@ class GPUdb(object):
         """
 
         @staticmethod
-        def validate_url(url=None):
+        def validate_url(url=None, keep_omitted_port=False):
             """Takes in a string URL, validates it, adds defaults where
             necessary, and returns a tuple with the URL components.
 
             Parameters:
                 url (str)
                     A string containing a Kinetica connection URL.
+
+                keep_omitted_port (bool)
+                    Optional argument.  If True, an HTTP URL that gives
+                    neither a port nor a path is given the port of its
+                    protocol, 80; for an address a server advertises whole.
+                    Default is False:  such a URL is given the default port
+                    of the database, 9191.
 
             Returns:
                 A two-part tuple, the first is whether or not the URL was able
@@ -5869,7 +6111,10 @@ class GPUdb(object):
                     port = 443
                 else:
                     if path == '':
-                        port = 9191
+                        # Written out where it is the protocol's own, so that
+                        # the address reads the same when it is parsed again
+                        # from its text
+                        port = 80 if keep_omitted_port else 9191
 
             # Don't list 443 in the URL if using HTTPS or no port given
             if (scheme == 'https' and port == 443) or port == None:
@@ -5898,7 +6143,8 @@ class GPUdb(object):
         port, protocol, path, and the full URL (as a string).
         """
 
-        def __init__(self, url=None, port=None, protocol=None, accept_full_urls_only=False):
+        def __init__(self, url=None, port=None, protocol=None, accept_full_urls_only=False,
+                     keep_omitted_port=False):
             """Takes in a string containing a full URL, or another :class:`URL`
             object, and creates a :class:`URL` object from it.
 
@@ -5918,6 +6164,13 @@ class GPUdb(object):
                     Optional argument.  If False, then be flexible in the parsing;
                     for example, if no port is given, use the default port.  If
                     True, then only accept full URLs only.  Default is False.
+
+                keep_omitted_port (bool)
+                    Optional argument.  If True, an HTTP URL that gives
+                    neither a port nor a path is given the port of its
+                    protocol, 80, as an address that a server advertises
+                    whole may mean.  Default is False:  such a URL is given
+                    the default port of the database, 9191.
             """
             # Handle an URL object
             if isinstance(url, self.__class__):
@@ -5939,8 +6192,7 @@ class GPUdb(object):
             full_url = None
 
             # Use the ValidateUrl class to validate the URL
-            url_valid = GPUdb.ValidateUrl.validate_url(url)
-
+            url_valid = GPUdb.ValidateUrl.validate_url(url, keep_omitted_port=keep_omitted_port)
             if not url_valid[0]:
                 raise GPUdbException("Failed to parse given url '{}': {}"
                                 "".format(url, url_valid[1]))
@@ -5965,7 +6217,7 @@ class GPUdb(object):
                         port = port_,
                         path = path
                 ))
-                self.__init__(full_url)
+                self.__init__(full_url, keep_omitted_port=keep_omitted_port)
                 return
 
             self.__using_default_protocol = protocol_.lower() == 'http'
@@ -6319,8 +6571,7 @@ class GPUdb(object):
                 # no path.  (The head node's path used to be kept with the
                 # host manager port, an address neither form answers at.)
                 host_manager_url = _address_resolution.build_host_manager_url(
-                        self.head_rank_url, bool( self.head_rank_url.path ), None,
-                        port, port )
+                        self.head_rank_url, bool( self.head_rank_url.path ), port )
 
                 self.__log_debug( "Created host manager URL: {}".format( host_manager_url ) )
             # end if
@@ -6388,7 +6639,7 @@ class GPUdb(object):
                     ", ha_status: {ha_status}"
                     " }}"
                     "".format( rank0     = self.head_rank_url,
-                               workers   = [str(u) for u in self.worker_rank_urls],
+                               workers   = [ (None if (u is None) else str(u)) for u in self.worker_rank_urls ],
                                hostnames = self.host_names,
                                hm        = self.host_manager_url,
                                primary   = self.is_primary_cluster,
@@ -6439,6 +6690,17 @@ class GPUdb(object):
         def worker_rank_urls( self ):
             """Returns the list of the worker rank  :class:`GPUdb.URL` objects
             for this cluster.  May be empty if worker http servers are disabled.
+
+            The list is indexed by rank:  entry `i` is worker rank `i + 1`,
+            and the entry of a rank that has been removed from the cluster
+            is None, so that the ranks after it keep their places.  Skip
+            the None entries when walking the list.
+
+            The connection builds the list when it arrives on the cluster,
+            by probing the addresses the cluster gives for its ranks; the
+            cluster it starts on is probed while connecting.  The record of
+            a cluster of the HA ring that the connection has not been on
+            has none.
             """
             return self.__worker_rank_urls
 
@@ -6446,7 +6708,8 @@ class GPUdb(object):
         @worker_rank_urls.setter
         def worker_rank_urls( self, value ):
             """Sets the list of the worker rank URLs for this cluster.  Must be
-            a list of strings.
+            a list of strings or :class:`GPUdb.URL` objects, with None at the
+            place of each rank that has been removed from the cluster.
             """
             # It needs to be a list
             if not isinstance( value, list ):
@@ -6454,8 +6717,9 @@ class GPUdb(object):
                                       "a list of strings or GPUdb.URL objects; "
                                       "given '{}' type {}"
                                       "".format( value, str(type(value)) ) )
-            # Each element must be a string or a URL object
-            if not all( [ isinstance( x, (str, GPUdb.URL) )
+            # Each element must be a string or a URL object, or None for a
+            # rank that has been removed
+            if not all( [ (x is None) or isinstance( x, (str, GPUdb.URL) )
                           for x in value ] ):
                 raise GPUdbException( "Property 'worker_rank_urls' must be "
                                       "a list of strings or GPUdb.URL objects; "
@@ -6464,9 +6728,10 @@ class GPUdb(object):
                                       "".format( value, str(type(value)) ) )
             # end if
 
-            # Convert each URL string to an URL object
+            # Convert each URL string to an URL object; the place of a
+            # removed rank is kept
             try:
-                self.__worker_rank_urls =  [ GPUdb.URL(x) for x in value ]
+                self.__worker_rank_urls =  [ (None if (x is None) else GPUdb.URL(x)) for x in value ]
             except Exception as ex:
                 raise GPUdbException( "Unable to set property 'worker_rank_urls'"
                                       "; error: {}"
@@ -6489,7 +6754,8 @@ class GPUdb(object):
             """
             if self.__multihead_snapshot is None:
                 self.__multihead_snapshot = GPUdb.MultiHeadSnapshot(
-                    self.__worker_rank_urls, bool( self.__worker_rank_urls ) )
+                    self.__worker_rank_urls,
+                    any( (url is not None) for url in self.__worker_rank_urls ) )
             return self.__multihead_snapshot
         # end multihead_snapshot
 
@@ -6500,6 +6766,11 @@ class GPUdb(object):
                                       "GPUdb.MultiHeadSnapshot; given {}"
                                       "".format( str( type( value ) ) ) )
             self.__multihead_snapshot = value
+            # The record reports the rank addresses the probe established;
+            # with no live worker left there is no list
+            established = value.worker_rank_urls
+            self.__worker_rank_urls   = ( established if any( (url is not None) for url in established )
+                                          else [] )
         # end setter
 
 
@@ -6523,6 +6794,10 @@ class GPUdb(object):
             piggybacked on another's switch can ask for addresses before that
             switch's probe has published any.  The marker makes it wait for,
             or perform, that probe.
+
+            A probe that could read nothing of the cluster, and had no rank
+            list from an earlier probe to go by, leaves the marker set:  the
+            probe is made again the next time one is asked for.
             """
             return self.__probe_owed
         # end probe_owed
@@ -6533,18 +6808,45 @@ class GPUdb(object):
         # end setter
 
 
+        @staticmethod
+        def _bare_host_name( name ):
+            """Given a hostname or an IP address, possibly with a protocol in
+            front (e.g. "http://host0") and a port or a path behind, return
+            the hostname or IP address alone (e.g. "host0").  An IPv6 address
+            keeps its brackets, as :attr:`GPUdb.URL.host` has it.
+            """
+            host = name.strip()
+            if ( "://" in host ):
+                host = host.split( "://", 1 )[ 1 ]
+            host = host.split( "/", 1 )[ 0 ]
+            if host.startswith( "[" ):
+                # A bracketed IPv6 address, with or without a port
+                end = host.find( "]" )
+                if ( end != -1 ):
+                    host = host[ : end + 1 ]
+            elif ( host.count( ":" ) == 1 ):
+                # A port; more than one colon is a bare IPv6 address
+                host = host.split( ":", 1 )[ 0 ]
+            # end if
+            return host
+        # end _bare_host_name
+
+
         @property
         def host_names( self ):
-            """Returns the list of hostnames for this cluster.
+            """Returns the list of hostnames for this cluster:  each a
+            hostname or an IP address, without the protocol (e.g. "host0",
+            "123.4.5.6").
             """
             return self.__host_names
 
 
         @host_names.setter
         def host_names( self, value ):
-            """Sets the list of the hostnames for this cluster.  May contain
-            the protocol in each string (e.g. "http://host0").  Must be a list
-            of strings.
+            """Sets the list of the hostnames for this cluster.  Must be a
+            list of strings.  A string may carry the protocol (e.g.
+            "http://host0"); the hostname or IP address alone is kept (e.g.
+            "host0"), once each.
             """
             # It needs to be a list
             if not isinstance( value, list ):
@@ -6560,7 +6862,14 @@ class GPUdb(object):
                                       "".format( value, str(type(value)) ) )
             # end if
 
-            self.__host_names = value
+            # Kept without the protocol, and once each
+            host_names = []
+            for name in value:
+                host = GPUdb.ClusterAddressInfo._bare_host_name( name )
+                if host not in host_names:
+                    host_names.append( host )
+            # end for
+            self.__host_names = host_names
         # end setter
 
 
@@ -6756,10 +7065,9 @@ class GPUdb(object):
             self.__log_debug( "Updating hostname list: {}".format([host_name for host_name in self.host_names]) )
 
             # Put the head rank's hostname in the saved hostnames (only if
-            # it doesn't exist there already)
-            head_rank_hostname = ("{protocol}://{host}"
-                                  "".format( protocol = self.head_rank_url.protocol.lower(),
-                                             host     = self.head_rank_url.host ) )
+            # it doesn't exist there already); the hostname alone, without
+            # the protocol
+            head_rank_hostname = self.head_rank_url.host
             if head_rank_hostname not in self.host_names:
                 self.__log_debug( "Adding head rank's hostname to hostname list: {}".format( head_rank_hostname ) )
                 self.__host_names.append( head_rank_hostname )
@@ -6768,9 +7076,9 @@ class GPUdb(object):
             # Put each worker rank's hostname in the saved hostnames (only if
             # it doesn't exist there already)
             for worker_url in self.worker_rank_urls:
-                worker_rank_hostname = ("{protocol}://{host}"
-                                  "".format( protocol = worker_url.protocol.lower(),
-                                             host     = worker_url.host ) )
+                if worker_url is None:
+                    continue    # a removed rank
+                worker_rank_hostname = worker_url.host
                 if worker_rank_hostname not in self.host_names:
                     self.__log_debug( "Adding worker rank's hostname to hostname list: {}".format( worker_rank_hostname ) )
                     self.__host_names.append( worker_rank_hostname )
@@ -6792,7 +7100,7 @@ class GPUdb(object):
                 True if this cluster contains a machine with the given
                 hostname or IP address, False otherwise.
             """
-            self.__log_debug( "Check for hostname {} in hostname list".format( host_name ) )
+            self.__log_debug( "Check for hostname {} in hostname list {}".format( host_name, self.host_names ) )
             if not isinstance( host_name, str):
                 msg = ("Need a string for the host name, given '{}'"
                        "".format( str(type(host_name)) ) )
@@ -6800,19 +7108,20 @@ class GPUdb(object):
                 return False
             # end if
 
-            # The hostnames carry the protocol as well as the hostname or IP
-            # address, so compare the host part alone, and exactly: a substring
-            # test took "10.0.0.1" for "http://10.0.0.12"
+            # The hostnames are kept without the protocol; compare exactly
+            # (a substring test took "10.0.0.1" for "10.0.0.12"), whatever
+            # the case, and with or without the brackets of an IPv6 address
             wanted = host_name.strip( "[]" ).lower()
             for host_name_ in self.host_names:
-                host = urlparse( host_name_ if ("://" in host_name_)
-                                 else ("//" + host_name_) ).hostname
+                host = host_name_.strip( "[]" ).lower()
                 if ( host == wanted ):
-                    self.__log_debug( "Found matching hostname in hostname list")
+                    self.__log_debug( "Found hostname {} in hostname list {}; it matches {}"
+                                      "".format( host_name, self.host_names, host_name_ ) )
                     return True
             # end for
 
-            self.__log_debug( "Hostname not found in hostname list")
+            self.__log_debug( "Hostname {} not found in hostname list {}"
+                              "".format( host_name, self.host_names ) )
             return False # found no match
         # end does_cluster_contain_node
 
@@ -6828,7 +7137,7 @@ class GPUdb(object):
     """
 
     # The version of this API
-    api_version = "7.2.3.16"
+    api_version = "7.2.3.17"
 
     # -------------------------  GPUdb Methods --------------------------------
 
@@ -7100,6 +7409,7 @@ class GPUdb(object):
         self._ha_sync_mode = GPUdb.HASynchronicityMode.DEFAULT
 
         self.poller_service: _FailbackPollerService = None
+        self.__unreadable_cluster_urls = set()
 
         # Load all gpudb schemas
         self.load_gpudb_schemas()
@@ -7330,7 +7640,37 @@ class GPUdb(object):
             # correctly fails the connection.
             self.__switch_url( self.get_url( stringified = False ),
                                self.get_num_cluster_switches() )
+
+            # A cluster kept in the ring although its system properties could
+            # not be read is not one to connect on:  the version check below
+            # reads them again, and a failure there fails the connection,
+            # though another cluster of the ring could serve it.  So walk on
+            # past such a cluster, once around the ring at most
+            for _ in range( self.__get_ha_ring_size() ):
+                if ( self.get_url() not in self.__unreadable_cluster_urls ):
+                    break
+                self.__switch_url( self.get_url( stringified = False ),
+                                   self.get_num_cluster_switches() )
+            # end for
+
+            # The walk can go round between such clusters and end on one;
+            # then no cluster of the ring can serve the connection
+            if ( self.get_url() in self.__unreadable_cluster_urls ):
+                raise GPUdbHAUnavailableException(
+                        "No clusters available for fail-over while connecting: every cluster that is "
+                        "running and not draining is one whose system properties could not be read ({}); "
+                        "clusters: {}".format( sorted( self.__unreadable_cluster_urls ),
+                                               [ str(u) for u in self.get_failover_urls() ] ) )
+            # end if
         # end if
+
+        # The probe the starting cluster owes
+        # ------------------------------------
+        # Discovery records the clusters and probes none of them.  The
+        # cluster the connection starts on is probed here, unless a
+        # fail-over just above has done it:  the head rank's own addresses
+        # first, then the ranks'.
+        self.__await_arrival_probe()
 
         # Check version compatibility with the server
         # -------------------------------------------
@@ -7870,8 +8210,8 @@ class GPUdb(object):
         ***This method should be called from the constructor initialization
         method only!***
         """
-        # The very first time we sleep, if at all, will be for one minute
-        parse_urls_reattempt_wait_interval_min = 1 # in minutes
+        # The very first time we sleep, if at all, will be for one minute,
+        # or for the time left before the time-out if that is less
         parse_urls_reattempt_wait_interval_sec = 60 # in seconds
 
         # Stringify the URLs for logging purposes
@@ -7900,39 +8240,32 @@ class GPUdb(object):
                 raise
             except GPUdbHostnameRegexFailureException as ex:
                 # There's no point in keep trying since the URLs aren't
-                # going to magically change.  But if the regex matches none
-                # of the addresses the server advertises and does match some
-                # of the user-given URLs, use those directly, head-node-only:
-                # the regex says which addresses the user can reach, and a
-                # matching URL of theirs has already answered.
-                # The match is on the host alone, as for the server's
-                # addresses.
+                # going to magically change.  The pattern selects among the
+                # addresses the server advertises, and matched none that was
+                # needed; the URLs the user gave are never matched against
+                # it, so every one of them stays, the primary included, and
+                # the connection continues through them.  A cluster is used
+                # through its head node only where the pattern rejects the
+                # addresses of its ranks, which its own probe finds.
+                # (The user-given URLs the pattern rejected used to be
+                # dropped here, and with none left the connection failed.)
                 hostname_regex = self.options.hostname_regex
-                accepted_urls = [ url for url in urls
-                                  if re.match( hostname_regex,
-                                               GPUdb.URL( str(url) ).host ) ]
-                if not accepted_urls:
-                    raise GPUdbException( "Could not connect to any working "
-                                          "Kinetica server due to hostname "
-                                          "regex mismatch (given URLs: {}): "
-                                          "the pattern <{}> matches no address "
-                                          "the server advertises and none of "
-                                          "the given URLs either; {}"
-                                          "".format( urls_str,
-                                                     hostname_regex.pattern,
-                                                     str(ex) ) )
-                # end if
-
-                self.__log_warn( "Disabling auto-discovery & multi-head "
-                                 "operations for this connection: the "
+                self.__log_warn( "The "
                                  "hostname regex <{}> matches no address the "
-                                 "server advertises, but does match {}, which "
-                                 "will be used directly; {}"
+                                 "server advertises where one was needed.  "
+                                 "The connection continues through the given "
+                                 "URLs {}, and the HA ring is not discovered "
+                                 "beyond them; the auto-discovery option is "
+                                 "left as it was set, and a cluster is used "
+                                 "through its head node only while the "
+                                 "pattern rejects the addresses of its "
+                                 "ranks.  The fix "
+                                 "is in the addresses the server advertises "
+                                 "or in the pattern, not in the connection "
+                                 "URL: {}"
                                  "".format( hostname_regex.pattern,
-                                            [ str(url) for url in accepted_urls ],
-                                            str(ex) ) )
-                self.__disable_auto_discovery = True
-                self.__process_cluster_information_for_all_urls( accepted_urls )
+                                            urls_str, str(ex) ) )
+                self.__record_urls_as_given( urls )
                 return
             except GPUdbException as ex:
                 self.__log_debug( "Attempt at parsing URLs failed: {}"
@@ -7944,45 +8277,49 @@ class GPUdb(object):
                 # how to handle new options effectively.
                 # If the user does not want us to retry, parse the URLs as is
                 if ( self.__initial_connection_attempt_timeout == 0 ):
-                    # Report the demotion; multi-head is being given up
-                    # because discovery failed and no retry was budgeted.
-                    if ( not self.__disable_auto_discovery ):
-                        self.__log_warn( "Disabling auto-discovery & multi-head"
-                                         " operations for this connection (no"
-                                         " retry: the initial connection attempt"
-                                         " timeout is 0): {}".format( str(ex) ) )
-                    # end if
-                    self.__disable_auto_discovery = True
+                    # Not knowing is not evidence:  the clusters are recorded
+                    # by the URLs given, and what each offers is read by the
+                    # probe made when the connection arrives on it.  The
+                    # user's own auto-discovery setting is left as it is.
+                    # (It used to be turned off here, for every cluster and
+                    # for the life of the connection, and was then read as
+                    # the user's choice.)
+                    self.__log_warn( "Discovery of the cluster(s) at user given URLs {} did not "
+                                     "complete and is not tried again now (the initial connection "
+                                     "attempt timeout is 0); connecting through the URLs as given.  "
+                                     "What each cluster offers is read when the connection arrives "
+                                     "on it: {}".format( urls_str, str(ex) ) )
+                    self.__record_urls_as_given( urls )
+                    return
                 else:
-                    # Do we keep trying another time?  Has enough time passed?
-                    curr_time   = time.time()
-                    keep_trying = ( (curr_time - start_time)
-                                    <= self.__initial_connection_attempt_timeout )
-                    self.__log_debug( "Keep trying to parse URLs?: {}"
-                                      "".format( keep_trying ) )
-                    if ( keep_trying ):
-                        self.__log_warn( "Attempt at parsing user given URLs {}"
-                                          " failed; waiting for {}"
-                                          " minute(s) before retrying"
-                                          "".format( urls_str, parse_urls_reattempt_wait_interval_min) )
-                        try:
-                            # We will sleep before trying again
-                            self.__log_debug( "Sleeping for {} minutes before "
-                                              "trying again"
-                                              "".format( parse_urls_reattempt_wait_interval_min ) )
-                            time.sleep( parse_urls_reattempt_wait_interval_sec )
-
-                            # The next time, we will sleep for twice as long
-                            parse_urls_reattempt_wait_interval_min = (2 * parse_urls_reattempt_wait_interval_min)
-                            parse_urls_reattempt_wait_interval_sec = (60 * parse_urls_reattempt_wait_interval_min)
-                        except ( KeyboardInterrupt, SystemExit ) as ex2:
-                            self.__log_debug( "Sleep interrupted ({}); throwing exception"
-                                              "".format( str(ex2) ) )
-                            raise GPUdbException( "Initial parsing of user "
-                                                  "given URLs interrupted: {}"
-                                                  "".format( str(ex2) ), ex2 )
-                        # end try
+                    # How long before the time-out; no wait is longer, and
+                    # with none left there is neither a wait nor a retry
+                    time_left = ( self.__initial_connection_attempt_timeout
+                                  - (time.time() - start_time) )
+                    if ( time_left <= 0 ):
+                        self.__log_debug( "No time left to try parsing the URLs again" )
+                        self.__start_on_user_given_urls( urls, ex )
+                        return
                     # end if
+
+                    wait_interval_sec = min( time_left, parse_urls_reattempt_wait_interval_sec )
+                    self.__log_warn( "Attempt at parsing user given URLs {}"
+                                     " failed; waiting for {} second(s)"
+                                     " before retrying"
+                                     "".format( urls_str, round( wait_interval_sec, 3 ) ) )
+                    try:
+                        # We will sleep before trying again
+                        time.sleep( wait_interval_sec )
+
+                        # The next time, we will sleep for twice as long
+                        parse_urls_reattempt_wait_interval_sec = (2 * wait_interval_sec)
+                    except ( KeyboardInterrupt, SystemExit ) as ex2:
+                        self.__log_debug( "Sleep interrupted ({}); throwing exception"
+                                          "".format( str(ex2) ) )
+                        raise GPUdbException( "Initial parsing of user "
+                                              "given URLs interrupted: {}"
+                                              "".format( str(ex2) ), ex2 )
+                    # end try
                 # end if
             # end try
         # end while
@@ -7996,6 +8333,79 @@ class GPUdb(object):
                                   "".format( urls_str ) )
         # end if
     # end __parse_urls
+
+
+    def __record_urls_as_given( self, urls ):
+        """Builds the ring from the user-given URLs as they stand, each
+        recorded by the address given with nothing read from the server:
+        for a connection whose discovery did not complete.
+
+        What the client found is kept apart from what the user set:  the
+        pass records the URLs as given where auto-discovery is off, and it is
+        off for this pass alone.  The user's setting is as it was afterwards,
+        so nothing is given up for the life of the connection, and what a
+        cluster offers is read by the probe made when the connection arrives
+        on it.
+        """
+        auto_discovery_disabled = self.__disable_auto_discovery
+        self.__disable_auto_discovery = True
+        try:
+            self.__process_cluster_information_for_all_urls( urls )
+        finally:
+            self.__disable_auto_discovery = auto_discovery_disabled
+        # end try
+    # end __record_urls_as_given
+
+
+    def __start_on_user_given_urls( self, urls, failure ):
+        """Builds the ring from the user-given URLs as they stand, for a
+        connection whose discovery did not complete within the initial
+        connection attempt timeout.
+
+        Each URL is recorded by the address given, with nothing read from the
+        server.  Auto-discovery is left as the user set it, so nothing is
+        given up for the life of the connection:  what a cluster offers is
+        read by the probe made when the connection arrives on it.  The
+        connection starts on a cluster that is running and not draining, the
+        choice being made by the constructor as for any ring, and is refused
+        here if there is none; a caller who disabled fail-over asked for the
+        first URL as it is, and gets it unchecked.
+
+        ***This method should be called from :meth:`__process_urls` only!***
+
+        Parameters:
+            urls (list of :class:`GPUdb.URL` or str)
+                The user-given URLs.
+
+            failure (Exception)
+                What the last discovery pass failed with.
+        """
+        urls_str = [ str(u) for u in urls ] if isinstance( urls, list ) else [ str( urls ) ]
+        cause    = GPUdbException.stringify_exception( failure )
+
+        self.__log_warn( "Could not discover the cluster(s) at user given URLs {} within the "
+                         "initial connection attempt timeout of {} second(s); connecting "
+                         "through the URLs as given: {}"
+                         "".format( urls_str, self.__initial_connection_attempt_timeout, cause ) )
+
+        auto_discovery_disabled = self.__disable_auto_discovery
+        self.__record_urls_as_given( urls )
+
+        if ( self.__disable_failover or auto_discovery_disabled ):
+            return
+        # end if
+
+        # The client's own read, as every check made while connecting is
+        if not any( self.__is_cluster_usable( cluster.head_rank_url, quick_check = False )
+                    for cluster in self.__cluster_info ):
+            raise GPUdbException( "Could not connect to any working Kinetica server within the "
+                                  "initial connection attempt timeout of {} second(s): the "
+                                  "database is not running, or is draining, at every one of "
+                                  "the given URLs {}; discovery failed with: {}"
+                                  "".format( self.__initial_connection_attempt_timeout,
+                                             urls_str, cause ) )
+        # end if
+    # end __start_on_user_given_urls
 
 
 
@@ -8061,6 +8471,10 @@ class GPUdb(object):
         # Each parse starts with an empty cluster list.
         self.__cluster_info = []
 
+        # The head rank URLs (as strings) of the clusters kept in the ring
+        # although their system properties could not be read
+        self.__unreadable_cluster_urls = set()
+
         # Convert the list of URLs to a set (to remove duplicates) and then
         # into a queue (so that we can add HA ring addresses as we get them
         # from servers and add them to the end of the queue while iterating
@@ -8095,8 +8509,85 @@ class GPUdb(object):
         # the same cluster (for the purpose of primary choosing)
         cluster_index_for_user_given_urls = []
 
+        # The user-given clusters recorded by their URL alone, because
+        # Kinetica is not running there or its system properties could not be
+        # read (index in the cluster list -> URL).  Nothing the cluster says
+        # of itself is known for such a record, so a URL a peer advertises
+        # for the same server by another address (a host name for the IP
+        # address given, or the reverse) cannot be matched to it by name, and
+        # the cluster would be listed twice.  Such a URL is matched by the
+        # address the name resolves to instead, and is then processed like
+        # any other, which tells whether the server answers there:
+        # -- if it does, the record made from what it says takes the place
+        #    of the bare one, and is known by the address the user gave too;
+        # -- if it does not either, the bare record stays, on the URL the
+        #    user gave, and is known by the advertised address as well.
+        bare_cluster_urls       = {}
+        bare_record_indices     = set() # every record made with a URL alone
+        superseded_bare_indices = {}    # index of a bare record -> index of the record replacing it
+
+        # The other addresses advertised for each HA ring peer queued, to
+        # try should the one queued not answer, and the hosts its ring list
+        # advertises under more than one peer (the address queued, as a
+        # string -> the two)
+        peer_alternates = {}
+
+        def known_by_its_other_addresses( cluster_info, url ):
+            """Has the record of a ring peer known by every address the ring
+            advertises for it, whichever of them it was recorded by; an
+            address that several peers share names none of them.  `url` is
+            the address of the peer that was queued.
+            """
+            ( others, shared ) = peer_alternates.get( str( url ), ( [], set() ) )
+            names = list( cluster_info.host_names )
+            for named in [ url ] + list( others ):
+                if (named.host not in shared) and (named.host not in names):
+                    names.append( named.host )
+                # end if
+            # end for
+            cluster_info.host_names = names
+        # end known_by_its_other_addresses
+        pending_same_server     = None  # (index of the bare record, size of the cluster list) for the URL being processed
+
+        def settle_same_server( bare_index, size_before ):
+            """Settles which record stays for a server known by two
+            addresses, once the advertised one has been processed.
+            """
+            if ( len( self.__cluster_info ) <= size_before ):
+                return
+            bare       = self.__cluster_info[ bare_index ]
+            advertised = self.__cluster_info[ size_before ]
+            if ( size_before in bare_record_indices ):
+                # The server does not answer at the advertised address
+                # either; the record just made for it is the last one
+                del self.__cluster_info[ size_before ]
+                bare_record_indices.discard( size_before )
+                self.__unreadable_cluster_urls.discard( str( advertised.head_rank_url ) )
+                bare.host_names = bare.host_names + advertised.host_names
+                self.__log_debug( "URL {} names the same server as user-given URL {}, which is kept"
+                                  "".format( str(advertised.head_rank_url), str(bare.head_rank_url) ) )
+            else:
+                advertised.host_names = advertised.host_names + bare.host_names
+                if ( self.primary_host
+                     and advertised.does_cluster_contain_node( self.primary_host ) ):
+                    advertised.is_primary_cluster = True
+                superseded_bare_indices[ bare_index ] = size_before
+                del bare_cluster_urls[ bare_index ]
+                self.__unreadable_cluster_urls.discard( str( bare.head_rank_url ) )
+                self.__log_debug( "Cluster {} replaces the record made for user-given URL {}: the same server, which answers there"
+                                  "".format( str(advertised.head_rank_url), str(bare.head_rank_url) ) )
+            # end if
+        # end settle_same_server
+
         # Parse each user given URL (until the queue is empty)
         while ( url_deque ):
+            # The record made for the last URL, if that named the server of
+            # an earlier bare record
+            if ( pending_same_server is not None ):
+                settle_same_server( *pending_same_server )
+                pending_same_server = None
+            # end if
+
             url     = url_deque.popleft()
             url_str = str( url )
 
@@ -8128,6 +8619,30 @@ class GPUdb(object):
                 # end if
 
                 continue
+            # end if
+
+            # Whether this URL, if a server advertised it, names the server
+            # of a user-given cluster recorded by its URL alone:  the same
+            # protocol, port and path, at an IP address that the other's name
+            # resolves to.  Two names that share an address are two clusters,
+            # as behind a shared ingress or load balancer.  Which record
+            # stays is settled once this URL has been processed.
+            if not is_user_given_url:
+                # By any address of its own that the ring advertises for it
+                ( others, shared ) = peer_alternates.get( url_str, ( [], set() ) )
+                named_by = [ url ] + [ other for other in others if (other.host not in shared) ]
+                for bare_index, bare_url in bare_cluster_urls.items():
+                    same = [ named for named in named_by
+                             if ( (bare_url.protocol == named.protocol)
+                                  and (bare_url.port == named.port)
+                                  and (bare_url.path == named.path)
+                                  and _address_resolution.is_same_server_address( bare_url.host, named.host ) ) ]
+                    if same:
+                        self.__log_debug( "URL {} names the same server as user-given URL {}".format( str(same[ 0 ]), str(bare_url) ) )
+                        pending_same_server = ( bare_index, len( self.__cluster_info ) )
+                        break
+                    # end if
+                # end for
             # end if
 
             # Skip auto-discovery of cluster information if the user says so
@@ -8162,6 +8677,32 @@ class GPUdb(object):
             # at connect time.)
             is_running, cluster_ha_status = self.__get_system_running_status( url, quick_check = False )
 
+            # Get system properties of the cluster, where it is running
+            sys_props = None
+            properties_failure = None
+            if is_running:
+                try:
+                    sys_props = self.__get_system_properties( url )
+                except GPUdbException as ex:
+                    properties_failure = ex
+                # end try
+            # end if
+
+            # A ring peer that did not answer, or gave no properties, is
+            # tried at the other addresses advertised for it before it is
+            # recorded as down or without its properties.  If it answers at
+            # one, that is the address it is processed by from here on; if
+            # at none, it is recorded by the first, as it always was.
+            first_url = url
+            if (sys_props is None) and (not is_user_given_url):
+                answered = self.__get_answering_alternate( url, peer_alternates )
+                if answered is not None:
+                    ( url, cluster_ha_status, sys_props ) = answered
+                    url_str    = str( url )
+                    is_running = True
+                # end if
+            # end if
+
             # Skip processing this URL if Kinetica is not running at this address
             # but create the 'ClusterAddressInfo' instance for it. It is not known
             # at this point in time whether it could come up later or not.
@@ -8171,133 +8712,190 @@ class GPUdb(object):
                 # the user, add it to the cluster list anyway
                 cluster_info = self.__create_cluster_address_info_with_hm_port( url, self.options.host_manager_port )
                 cluster_info.ha_status = cluster_ha_status
+                known_by_its_other_addresses( cluster_info, first_url )
                 self.__cluster_info.append( cluster_info )
+
+                bare_record_indices.add( len( self.__cluster_info ) - 1 )
+                if is_user_given_url:
+                    bare_cluster_urls[ len( self.__cluster_info ) - 1 ] = url
+                # end if
 
                 self.__log_debug( "Added non-running cluster with {} URL: {}".format( "user-given" if is_user_given_url else "server-known", url_str ) )
 
                 continue
             # end if
 
-            # Get system properties of the cluster, if can't get it, skip
-            # to the next one
-            sys_props = None
-            try:
-                sys_props = self.__get_system_properties( url )
-            except GPUdbException as ex:
+            # If the system properties could not be got, skip to the next
+            # URL
+            if sys_props is None:
+                ex = properties_failure
 
-                # If this URL has been discovered by the API, then add it to
-                # the cluster list anyway
-                if ( is_user_given_url ):
-                    self.__log_debug( "Skipping failed system properties lookup user-given URL: {}".format( url_str ) )
-                else:
-                    # Create a cluster info object with just the given URL and the
-                    # host manager port in the option
-                    cluster_info = self.__create_cluster_address_info_with_hm_port( url, self.options.host_manager_port )
-                    self.__cluster_info.append( cluster_info )
-                    self.__log_debug( "Added failed system properties lookup cluster with server-known URL: {}".format( str(cluster_info) ) )
+                # Whether this URL has been discovered by the API or given by
+                # the user, add it to the cluster list anyway, as one where
+                # Kinetica is not running is added:  the cluster is there, and
+                # the client must be able to fail over to it.  (A user-given
+                # URL used to be left out, so the client could not use that
+                # cluster for the life of the connection.)  Create a cluster
+                # info object with just the given URL and the host manager
+                # port in the option
+                cluster_info = self.__create_cluster_address_info_with_hm_port( url, self.options.host_manager_port )
+                cluster_info.ha_status = cluster_ha_status
+                known_by_its_other_addresses( cluster_info, first_url )
+                self.__cluster_info.append( cluster_info )
+                self.__unreadable_cluster_urls.add( str( cluster_info.head_rank_url ) )
+                bare_record_indices.add( len( self.__cluster_info ) - 1 )
+                if is_user_given_url:
+                    bare_cluster_urls[ len( self.__cluster_info ) - 1 ] = url
                 # end if
 
+                self.__log_debug( "Added failed system properties lookup cluster with {} URL: {}; error: {}".format(
+                        "user-given" if is_user_given_url else "server-known", str(cluster_info),
+                        GPUdbException.stringify_exception( ex )
+                ))
+
+                continue
+            # end if
+
+            # Create an object to store all the information about this cluster.
+            # A failure here is of this cluster alone:  it is recorded by the
+            # URL that reached it, and the pass goes on with the other URLs.
+            # (It used to end the pass, and every URL was then processed again
+            # with auto-discovery off, which cost multi-head operations on the
+            # clusters that had been discovered.)
+            try:
+                cluster_info = self.__create_cluster_address_info( url, sys_props )
+            except GPUdbUnauthorizedAccessException:
+                # Any permission related problem should get propagated
+                raise
+            except GPUdbException as ex:
+                cluster_info = self.__create_cluster_address_info_with_hm_port( url, self.options.host_manager_port )
+                cluster_info.ha_status = cluster_ha_status
+                # Known by the addresses it advertises, as well as the URL
+                # that reached it, so that a peer naming it by one of them is
+                # not taken for another cluster and recorded a second time
+                cluster_info.host_names = cluster_info.host_names + [
+                        name for name in _address_resolution.advertised_hosts(
+                                sys_props, _address_resolution.is_local_address( url.host ),
+                                with_worker_ranks = True )
+                        if name not in cluster_info.host_names ]
+                if not is_user_given_url:
+                    known_by_its_other_addresses( cluster_info, first_url )
+                # end if
+                self.__cluster_info.append( cluster_info )
+                cause = GPUdbException.stringify_exception( ex )
+
+                if isinstance( ex, GPUdbHostnameRegexFailureException ):
+                    # The pattern selects among the addresses the server
+                    # advertises; it rejected them all, which leaves this
+                    # cluster to be used through the URL that reached it,
+                    # and that URL is never matched against the pattern
+                    if is_user_given_url:
+                        cluster_index_for_user_given_urls.append( len( self.__cluster_info ) - 1 )
+                    # end if
+                    self.__log_warn( "The hostname regex <{}> matches none of the addresses that the "
+                                     "cluster at {} URL {} advertises for one of its hosts or ranks; the "
+                                     "connection continues through that URL, and operations on this cluster "
+                                     "will use the head node only while the pattern rejects the addresses of "
+                                     "any of its ranks.  The fix is in the addresses the server "
+                                     "advertises or in the pattern, not in the connection URL: {}"
+                                     "".format( self.options.hostname_regex.pattern,
+                                                "user-given" if is_user_given_url else "server-known",
+                                                url_str, cause ) )
+                else:
+                    # Kept in the ring by that URL.  It answers requests, its
+                    # properties included, so the connection may start on it
+                    # as on any other, and fail over to it
+                    bare_record_indices.add( len( self.__cluster_info ) - 1 )
+                    if is_user_given_url:
+                        bare_cluster_urls[ len( self.__cluster_info ) - 1 ] = url
+                        # A cluster of the user's that answered, as any other
+                        # is, for the choice of the primary cluster
+                        cluster_index_for_user_given_urls.append( len( self.__cluster_info ) - 1 )
+                    # end if
+                    self.__log_warn( "Could not make out the cluster at {} URL {} from its system "
+                                     "properties; it stays in the ring by that URL alone: {}"
+                                     "".format( "user-given" if is_user_given_url else "server-known",
+                                                url_str, cause ) )
+                # end if
+
+                # Its HA ring peers are discovered from it all the same, as
+                # far as they can be:  the properties were read
+                try:
+                    self.__queue_ha_ring_head_nodes( sys_props, url_deque, peer_alternates )
+                except GPUdbException as ex2:
+                    self.__log_warn( "Could not read the HA ring of the cluster at URL {}; its peers "
+                                     "are not discovered from it: {}"
+                                     "".format( url_str, GPUdbException.stringify_exception( ex2 ) ) )
+                # end try
                 continue
             # end try
-
-            # Create an object to store all the information about this cluster
-            # (this could fail due to a host name regex mismatch)
-            cluster_info = self.__create_cluster_address_info( url, sys_props )
 
             # Record the last-seen HA drain state for this cluster.  A
             # running-but-draining cluster reaches this point (see above), so
             # storing it here lets the routing predicate skip it later.
             cluster_info.ha_status = cluster_ha_status
 
-            # If this is a user-given URL, verify connectivity to the cluster
-            # it connects to using that cluster's known head rank URL
+            # A user-given URL carries the connection as it was given.  Whether
+            # the head rank answers at an address the server gives for it is
+            # checked by the probe made when the connection arrives on the
+            # cluster, the starting cluster's while connecting; nothing is
+            # probed here, for a user-given cluster or a discovered one.
             if is_user_given_url:
-
-                cluster_head_node_url = cluster_info.head_rank_url
-
-                if url != cluster_head_node_url:
-
-                    # Whether the head rank answers at any of the addresses
-                    # advertised for it.  If not, this cluster is
-                    # used through the user-given URL alone, head-node-only;
-                    # the rest of the connection is unaffected.  (This used to
-                    # disable auto-discovery for the whole connection.)
-                    reachable_head_node_url = _address_resolution.resolve_reachable_head_node_url(
-                            sys_props,
-                            cluster_head_node_url,
-                            _address_resolution.is_local_address( url.host ),
-                            self.options.hostname_regex,
-                            self.__is_rank_reachable,
-                            self.__get_system_properties )
-
-                    if reachable_head_node_url is None:
-
-                        self.__log_debug(
-                                "Multi-head operations unavailable for the cluster reached via <{}>: reachable with the user-given URL but not with its server-known URL <{}>".format(
-                                url_str, cluster_head_node_url
-                        ))
-
-                        # Record this cluster by the URL that works, with no
-                        # rank addresses, and carry on to the next URL
-                        degraded = self.__create_cluster_address_info_with_hm_port( url, self.options.host_manager_port )
-                        degraded.ha_status = cluster_ha_status
-                        # Known by every address it advertises, as well as
-                        # the URL that works, so that a peer naming it by an
-                        # advertised address is not taken for another cluster
-                        degraded.host_names = degraded.host_names + [ name for name in cluster_info.host_names
-                                                                      if name not in degraded.host_names ]
-
-                        cluster_index_for_user_given_urls.append( len(self.__cluster_info) )
-                        self.__cluster_info.append( degraded )
-
-                        # Its HA ring peers are discovered from it all the
-                        # same: the properties came from the URL that works
-                        self.__queue_ha_ring_head_nodes( sys_props, url_deque )
-                        continue
-                    # end if
-
-                    if reachable_head_node_url != cluster_head_node_url:
-                        self.__log_debug(
-                                "Head rank did not answer at its preferred address <{}> but did at <{}>; multi-head stays enabled and the connection continues through the user-given URL <{}>".format(
-                                cluster_head_node_url, reachable_head_node_url, url_str
-                        ))
-                    # end if
-
-                    # A head rank answered, so the cluster's advertised
-                    # addresses are reachable and multi-head is viable.  But
-                    # answering is not being this cluster: an address the
-                    # server reports for itself can reach a different Kinetica
-                    # from here.  So the connection stays on the URL the
-                    # caller gave, through which the cluster's own properties
-                    # arrived.
-                    cluster_info.head_rank_url = url
-                    cluster_info.host_manager_url = self.__build_host_manager_url( url, sys_props )
-
-                    user_host_name = "{}://{}".format( url.protocol.lower(), url.host )
-                    if user_host_name not in cluster_info.host_names:
-                        cluster_info.host_names = cluster_info.host_names + [ user_host_name ]
-                    if ( self.primary_host
-                         and cluster_info.does_cluster_contain_node( self.primary_host ) ):
-                        cluster_info.is_primary_cluster = True
-
-                    self.__log_debug(
-                            "Verified connectivity with user-given URL {} at server-known URL {}; adding index {} to user-given processed cluster list".format(
-                            url_str, reachable_head_node_url, len(self.__cluster_info)
-                    ))
-                # end if
-
                 cluster_index_for_user_given_urls.append( len(self.__cluster_info) )
             # end if
 
 
+            if not is_user_given_url:
+                known_by_its_other_addresses( cluster_info, first_url )
+            # end if
             self.__cluster_info.append( cluster_info )
 
             self.__log_debug( "Added URL {} -> cluster {}".format( url_str, str(cluster_info) ) )
 
-            self.__queue_ha_ring_head_nodes( sys_props, url_deque )
+            # A ring list that the hostname regex rejects an entry of costs
+            # the peers this cluster names, and nothing else:  the cluster
+            # is recorded, and the pass goes on.  (It used to end the pass,
+            # and the whole connection then went on with the given URLs
+            # alone and with multi-head operations off.)
+            try:
+                self.__queue_ha_ring_head_nodes( sys_props, url_deque, peer_alternates )
+            except GPUdbHostnameRegexFailureException as ex:
+                self.__log_warn( "The hostname regex <{}> matches none of the addresses by which the "
+                                 "cluster at URL {} names a cluster of its HA ring; the clusters it "
+                                 "names are not discovered from it, and the connection continues "
+                                 "with the clusters found otherwise.  The fix is in the addresses "
+                                 "the server advertises or in the pattern, not in the connection "
+                                 "URL: {}"
+                                 "".format( self.options.hostname_regex.pattern, url_str,
+                                            GPUdbException.stringify_exception( ex ) ) )
+            # end try
         # end while
 
-        # Check that we have got at least one working URL
+        if ( pending_same_server is not None ):
+            settle_same_server( *pending_same_server )
+        # end if
+
+        # Take the bare records that were replaced out of the cluster list,
+        # and point what referred to them at the records that replaced them
+        if superseded_bare_indices:
+            def index_after_removal( index ):
+                index = superseded_bare_indices.get( index, index )
+                return index - len( [ i for i in superseded_bare_indices if (i < index) ] )
+            # end index_after_removal
+
+            cluster_index_for_user_given_urls = [ index_after_removal( index )
+                                                  for index in cluster_index_for_user_given_urls ]
+            self.__cluster_info = [ cluster for (index, cluster) in enumerate( self.__cluster_info )
+                                    if (index not in superseded_bare_indices) ]
+        # end if
+
+        # Check that we have got at least one working URL.  A ring of nothing
+        # but clusters whose system properties could not be read has none:
+        # no cluster in it has answered a request, so the connection is
+        # refused, as it was when such clusters were left out of the ring
+        if ( self.__get_ha_ring_size() == len( self.__unreadable_cluster_urls ) ):
+            self.__cluster_info = []
+        # end if
         if ( self.__get_ha_ring_size() == 0 ):
             self.__log_error( "No clusters found at user given URLs {}!".format( urls_str ) )
             raise GPUdbException( "Could not connect to any working Kinetica server, given URLs: {}".format( urls_str ) )
@@ -8381,6 +8979,24 @@ class GPUdb(object):
         # Randomize the URL indices taking care that the primary cluster is
         # always at the front
         self.__randomize_clusters()
+
+        # The connection does not start on a cluster whose system properties
+        # could not be read, whatever its place in the ring and whether or
+        # not the client may fail over:  it starts on the first cluster in
+        # the order that is not one of those, as it did while they were left
+        # out of the ring.  (There is one:  a ring of nothing else was
+        # refused above.)
+        if self.__unreadable_cluster_urls:
+            for pointer, cluster_index in enumerate( self.__cluster_indices ):
+                head_rank_url = str( self.__cluster_info[ cluster_index ].head_rank_url )
+                if ( head_rank_url not in self.__unreadable_cluster_urls ):
+                    self.__log_debug( "Starting on cluster {}, the first whose system properties could be read"
+                                      "".format( head_rank_url ) )
+                    self._set_curr_cluster_index_pointer( pointer )
+                    break
+                # end if
+            # end for
+        # end if
     # end __parse_urls_once
 
 
@@ -8846,9 +9462,10 @@ class GPUdb(object):
     def __get_host_names_from_system_properties( self, sys_props, hostname_regex ):
         """Given system properties, extract the hostnames or IP addresses of all the
         physical nodes (machines) used in the cluster, whether or not there are
-        active ranks running on any of them.  Each string will contain the protocol
-        and the hostname or the IP address, e.g. "http://abcd.com",
-        "https://123.4.5.6".
+        active ranks running on any of them.  The system properties list each
+        with the protocol, e.g. "http://abcd.com", "https://123.4.5.6"; the
+        protocol is stripped off, so each string returned is the hostname or
+        the IP address alone, e.g. "abcd.com", "123.4.5.6".
 
         Parameters:
             sys_props (dict)
@@ -8860,7 +9477,7 @@ class GPUdb(object):
                 first one.
 
         Returns:
-            A list of strings containing hostnames or IP addresses along with
+            A list of strings containing hostnames or IP addresses, without
             the protocol.  These are not full URLs.
         """
 
@@ -8897,38 +9514,45 @@ class GPUdb(object):
             hostnames = hostname_str.split(",")
             found = False
 
+            # Whether the regex turned down a name that could have been used
+            regex_rejected_a_name = False
+
             # Try to find a usable hostname for this host
             for hostname in hostnames:
+
+                # The hostname or IP address alone, without the protocol, the
+                # port or the path the entry may carry:  what is kept, and
+                # what a regex is matched against
+                bare_hostname = GPUdb.ClusterAddressInfo._bare_host_name( hostname )
 
                 # If a regex is given, get a matching hostname--if there isn't
                 # a match, throw an error.  If no regex is given, take
                 # the first hostname.
                 do_add = False
                 if hostname_regex is None:
-                    # No regex is given, so we'll take the first one
-                    self.__log_debug( "Keeping hostname: {}".format( hostname ) )
-                    do_add = True
-                else:
-                    # The hostname might have the protocol; strip that out
-                    split_hostname = hostname.split( "://" )
-                    if ( len(split_hostname) > 1 ):
-                        host = split_hostname[ 1 ]
-                    else:
-                        host = split_hostname[ 0 ]
-                    # end if
-
-                    # Check if this hostname matches the regex
-                    do_add = re.match( hostname_regex, host )
-                    do_add = (do_add is not None)
+                    # No regex is given, so we'll take the first one that
+                    # names a host
+                    do_add = bool( bare_hostname )
                     if do_add:
-                        self.__log_debug( "Keeping matching hostname: {}".format( hostname ) )
+                        self.__log_debug( "Keeping hostname: {}".format( bare_hostname ) )
                     else:
-                        self.__log_debug( "Skipping non-matching hostname: {}".format( hostname ) )
+                        self.__log_debug( "Skipping an entry that names no host: '{}'".format( hostname ) )
+                else:
+                    # Check if this hostname matches the regex.  An entry
+                    # that names no host is not one the regex turned down
+                    do_add = bool( bare_hostname ) and (re.match( hostname_regex, bare_hostname ) is not None)
+                    if do_add:
+                        self.__log_debug( "Keeping matching hostname: {}".format( bare_hostname ) )
+                    elif bare_hostname:
+                        regex_rejected_a_name = True
+                        self.__log_debug( "Skipping non-matching hostname: {}".format( bare_hostname ) )
+                    else:
+                        self.__log_debug( "Skipping an entry that names no host: '{}'".format( hostname ) )
                 # end if
 
                 if ( do_add ):
                     # We've decided to use this hostname
-                    cluster_host_names.append( hostname )
+                    cluster_host_names.append( bare_hostname )
                     found = True
                     break
                 # end if
@@ -8936,16 +9560,21 @@ class GPUdb(object):
 
             if not found:
                 # No eligible hostname found!
-                if (hostname_regex is not None):
-                    # The reason we don't have a URL is because it didn't
-                    # match the given regex
+                if regex_rejected_a_name:
+                    # The reason we don't have a hostname is that the regex
+                    # matched none of those there were
                     msg = ("No matching hostname found for host #{} (given hostname regex {})"
                            "".format( i, hostname_regex.pattern ) )
                     raise GPUdbHostnameRegexFailureException( msg )
                 # end inner if
 
-                raise GPUdbException("No matching hostname found for host #{}."
-                                     "".format( i ) )
+                # Nothing usable was advertised for this host, and the
+                # regex, if there is one, turned nothing down.  The host is
+                # kept by what it does advertise, as it always was:  a name
+                # is missing, and the cluster is not the worse for it
+                self.__log_debug( "No usable hostname for host #{} in '{}': '{}'"
+                                  "".format( i, hostname_key, hostname_str ) )
+                cluster_host_names.append( GPUdb.ClusterAddressInfo._bare_host_name( hostnames[ 0 ] ) )
             # end if
         # end for
 
@@ -8965,14 +9594,14 @@ class GPUdb(object):
 
     def __build_host_manager_url( self, url, sys_props, host_manager_port = None ):
         """The host manager URL for the cluster whose head node is reached at
-        `url`: the address the cluster publishes for
-        that host, or one derived from `url` -- through httpd where the
-        cluster reports it, or at the host manager port the cluster reports
-        (unless one other than the default was set).  `sys_props` is the
-        cluster's system properties, or None for a cluster with none (one that
-        was down, say), for which httpd is told from `url` having a path.
-        Each cluster's own properties decide; one cluster with httpd used to
-        make every cluster's host manager URL an httpd one.
+        `url`, assembled from `url`:  through httpd where the cluster reports
+        it and `url` has a path, with gpudb-host-manager as the last segment
+        of the path; otherwise the protocol and host of `url` at the host
+        manager port (`host_manager_port`, or the one in the options).
+        Nothing the cluster publishes for its host manager is read.
+        `sys_props` is the cluster's system properties, or None for a cluster
+        with none (one that was down, say), for which httpd is told from
+        `url` having a path.  Each cluster's own properties decide.
         """
         if host_manager_port is None:
             host_manager_port = self.options.host_manager_port
@@ -8981,8 +9610,7 @@ class GPUdb(object):
                              if (sys_props is not None) else bool( url.path ) )
         try:
             host_manager_url = _address_resolution.build_host_manager_url(
-                    url, is_httpd_enabled, sys_props, host_manager_port,
-                    GPUdb._DEFAULT_HOST_MANAGER_PORT )
+                    url, is_httpd_enabled, host_manager_port )
         except Exception as ex:
             raise GPUdbException( "Error creating the host manager URL: {}".format(GPUdbException.stringify_exception( ex )) )
 
@@ -9040,10 +9668,12 @@ class GPUdb(object):
     def __create_cluster_address_info( self, url, sys_props ):
         """Given system properties, extract all the relevant address information
         about the cluster and create an object containing the following:
-        -- active head rank URL
-        -- all worker rank URLs
+        -- head rank URL:  the URL the cluster was reached at
         -- host manager URL
         -- hostnames for all the nodes in the cluster
+
+        It holds no worker rank URLs:  that list is built by the probe made
+        when the connection arrives on the cluster.
 
         Parameters:
             url (GPUdb.URL)
@@ -9064,41 +9694,32 @@ class GPUdb(object):
         # machine cannot be it.
         server_is_local = _address_resolution.is_local_address( url.host )
 
-        # Get the rank URLs (head and worker ones).  All or nothing: the list
-        # is rank-indexed, so one address naming this machine withdraws them
-        # all rather than shifting the rest.
-        rank_urls = _address_resolution.rank_urls_if_all_credible(
-            self.__get_rank_urls( sys_props, self.options.hostname_regex ),
-            server_is_local, "rank address" )
+        # The rank addresses are read here only to find what cannot be used
+        # at all (an address the hostname regex rejects, say):  the record
+        # carries no rank list.  That list is built by the probe made when
+        # the connection arrives on the cluster, and by nothing else, so that
+        # nothing is routed to an address nothing has probed.
+        self.__get_rank_urls( sys_props, self.options.hostname_regex )
 
-        # Get the head node URL and keep it separately
-        if ( len(rank_urls) > 0 ):
-            self.__log_debug( "Assigning head rank URL {} from server-known rank URLs: {}"
-                              "".format( rank_urls[0], [str(u) for u in rank_urls] ) )
-            head_rank_url = rank_urls.pop( 0 )
-
-            # Rank 0 cannot be removed, but should a blank slot be reported
-            # for it, use the given URL rather than none
-            if head_rank_url is None:
-                head_rank_url = url
-
-            # The cluster record lists the live workers.  A removed rank's
-            # slot matters to routing, which indexes the list by rank, so
-            # the slots are kept for the record's first multi-head snapshot
-            worker_rank_slots = rank_urls
-            rank_urls = [ rank_url for rank_url in rank_urls if rank_url is not None ]
-        else:
-            worker_rank_slots = []
-            # No ranks were found from system properties; so just use the given
-            # URL as the head rank URL
-            self.__log_debug( "Assigning head rank URL to the user-given one {}, as no server-known worker rank URLs found"
-                              "".format( str(url) ) )
-            head_rank_url = url
-        # end if
+        # The cluster is recorded at the URL it was reached at:  the one the
+        # user gave, or the one its HA ring named it by.  Whether its head
+        # rank answers at an address the server gives for it is checked by
+        # that same probe, first.
+        head_rank_url = url
+        rank_urls     = []
 
         # Get hostnames for all the nodes/machines in the cluster
         cluster_hostnames = self.__get_host_names_from_system_properties( sys_props,
                                                                           self.options.hostname_regex )
+
+        # The record is known by every host the cluster advertises, the
+        # hosts of its ranks and the ones the regex passes over included, so
+        # that a ring naming the cluster by any of them finds the record
+        # already made
+        cluster_hostnames = cluster_hostnames + [
+                name for name in _address_resolution.advertised_hosts( sys_props, server_is_local,
+                                                                       with_worker_ranks = True )
+                if name not in cluster_hostnames ]
 
         # Create the host manager URL
         host_manager_url = self.__build_host_manager_url( head_rank_url, sys_props )
@@ -9118,14 +9739,6 @@ class GPUdb(object):
         # Kept for get_system_properties()
         cluster_info.system_properties = sys_props
 
-        # The snapshot multi-head objects route on until the connection's
-        # probe replaces it keeps the slot of a removed rank, as the probe's
-        # own does:  a probe that cannot refresh the addresses falls back to
-        # this list, and without the slots every rank above a removed one
-        # would be taken for the rank below it
-        if len( worker_rank_slots ) != len( rank_urls ):
-            cluster_info.multihead_snapshot = GPUdb.MultiHeadSnapshot(
-                worker_rank_slots if rank_urls else [], bool( rank_urls ) )
 
         # Check if this cluster is the primary cluster
         if ( self.primary_host
@@ -9141,7 +9754,7 @@ class GPUdb(object):
 
 
 
-    def __queue_ha_ring_head_nodes( self, sys_props, url_deque ):
+    def __queue_ha_ring_head_nodes( self, sys_props, url_deque, peer_alternates ):
         """Queue the head nodes of the HA ring a cluster's system properties
         name, the ones not already known, for the cluster parse to process.
         A cluster known by the user's URL alone, its advertised head address
@@ -9152,22 +9765,58 @@ class GPUdb(object):
             sys_props (dict)
                 The cluster's system properties.
             url_deque (collections.deque of GPUdb.URL)
-                The parse's queue of URLs still to process; the peers not yet
-                known are appended to it.
+                The parse's queue of URLs still to process; the first address
+                of each peer not yet known is appended to it.
+            peer_alternates (dict)
+                The parse's record of the other addresses of each peer
+                queued, by the address queued (as a string):  a pair of
+                those addresses and the hosts that the ring list advertises
+                under more than one peer.  See
+                :meth:`__get_answering_alternate`.
         """
-        ha_ring_head_node_urls = self.__get_ha_ring_head_node_urls( sys_props )
-        self.__log_debug( "Got HA ring head node URLs: {}".format( [ str(u) for u in ha_ring_head_node_urls] ) )
-        for ha_url in ha_ring_head_node_urls:
-            if ( self.__get_index_of_cluster_containing_node( ha_url.host ) == -1 ):
-                # We have not encountered this cluster yet; add it to the
-                # queue of URLs to process
-                if ha_url not in url_deque:
-                    url_deque.append( ha_url )
-                    self.__log_debug( "HA ring head node URL {} not found in known clusters; adding to queue to process".format(str(ha_url)))
-                # end if
-            else:
-                self.__log_debug( "HA ring head node URL {} found in known clusters; skipping".format(str(ha_url)))
+        # An address the ring advertises under several peers names none of
+        # them, so it cannot say a peer is known
+        shared = set()
+        peers  = _address_resolution.get_ha_ring_head_node_candidates( sys_props, self.options.hostname_regex,
+                                                                       shared )
+        self.__log_debug( "Got HA ring head node URLs: {}".format( [ [ str(u) for u in peer ] for peer in peers ] ) )
+
+        for peer in peers:
+            # The addresses of the peer that no known cluster carries.  A
+            # cluster's record carries every address advertised for it, so a
+            # peer all of whose own addresses are carried is known.  One
+            # that has an address of its own besides is not:  the address it
+            # has in common with a known cluster may be one that several
+            # clusters advertise, and a peer must not be lost to that.
+            not_carried = [ ha_url for ha_url in peer
+                            if ( self.__get_index_of_cluster_containing_node( ha_url.host ) == -1 ) ]
+            its_own     = [ ha_url for ha_url in peer if (ha_url.host not in shared) ]
+            if ( (not not_carried)
+                 or ( its_own and all( (ha_url not in not_carried) for ha_url in its_own ) ) ):
+                self.__log_debug( "HA ring head node URLs {} found in known clusters; skipping".format( [ str(u) for u in peer ] ) )
+                continue
             # end if
+
+            # Queued already, at an address of its own, by another cluster
+            # of the ring or by the user
+            if any( (ha_url.host not in shared)
+                    and ( (ha_url in url_deque)
+                          or any( ha_url in others for ( others, _ ) in peer_alternates.values() ) )
+                    for ha_url in peer ):
+                continue
+            # end if
+
+            # We have not encountered this cluster yet; add the first of
+            # those addresses to the queue of URLs to process, and keep the
+            # rest to fall back through should that one not answer
+            first = not_carried[ 0 ]
+            if first in url_deque:
+                continue
+            # end if
+            url_deque.append( first )
+            peer_alternates[ str( first ) ] = ( not_carried[ 1: ], shared )
+            self.__log_debug( "HA ring head node URL {} not found in known clusters; adding to queue to process (alternates: {})"
+                              "".format( str(first), [ str(u) for u in not_carried[ 1: ] ] ) )
         # end for
 
         self.__log_debug(
@@ -9177,112 +9826,69 @@ class GPUdb(object):
     # end __queue_ha_ring_head_nodes
 
 
-    def __get_ha_ring_head_node_urls( self, sys_props ):
-        """Given system properties, extract the head node URLs for the
-        high-availability cluster.
+    def __get_answering_alternate( self, first, peer_alternates ):
+        """Finds, among the other addresses advertised for a ring peer, one
+        at which the peer answers, after its first address did not:  so that
+        the peer is recorded as down only once none of them did.
+
+        An address that a known cluster carries is that cluster's, and is
+        not tried; nor is an address that several peers are advertised at
+        taken where a known cluster answers at it.
 
         Parameters:
-            sys_props (dict)
-                A dictionary containing system properties for some cluster.
+            first (GPUdb.URL)
+                The address of the peer that was queued, and did not answer
+                or gave no system properties.
+            peer_alternates (dict)
+                As for :meth:`__queue_ha_ring_head_nodes`.
 
         Returns:
-            A list of full URLs for each of the head nodes in the
-            high availability cluster, if any is set up.
+            A tuple of the address (:class:`GPUdb.URL`), the HA status read
+            there and the system properties read there; or None if the peer
+            answers at none of its other addresses.
         """
+        ( rest, shared ) = peer_alternates.get( str( first ), ( [], set() ) )
 
-        hostname_regex = self.options.hostname_regex
-
-        self.__log_debug( "Extracting server-known HA head node URLs from system properties{}"
-                          "".format( "" if not hostname_regex else " using user-given regex: " + hostname_regex.pattern ) )
-
-        # If HA is no set up, just return an empty list
-        if C._enable_ha not in sys_props:
-            return []
-
-        # Same deal as above...
-        if sys_props[ C._enable_ha ].lower() != "true":
-            return []
-
-        # Return an empty list if no HA ring head node URLs are found
-        if C._SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS not in sys_props:
-            return []
-
-        ha_ring_head_nodes_str = sys_props[ C._SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS ]
-        if ( len( ha_ring_head_nodes_str ) == 0 ):
-            return []
-
-        # Parse the HA ring head node addresses
-        # -------------------------------------
-        ha_ring_head_node_urls = []
-
-        ha_ring_head_nodes_url_lists = ha_ring_head_nodes_str.split(";")
-
-        # Parse each entry (corresponds to a cluster)
-        for ha_ring_head_nodes_url_list in ha_ring_head_nodes_url_lists:
-
-            # Each cluster's head node can have multiple URLs associated with it
-            url_strs = ha_ring_head_nodes_url_list.split(",")
-            found = False
-
-            # Pick one URL out of the many
-            for url_str in url_strs:
-                # If a regex is given, get a matching URL--if there isn't
-                # a match, throw an error.  If no regex is given, take
-                # the first URL.
-                do_add = False
-
-                # Ensure it's a valid URL
-                try:
-                    url = GPUdb.URL( url_str )
-                except Exception as ex:
-                    raise GPUdbException( "Unable to parse HA head node URL '{}' "
-                                          "".format( url_str) )
-                # end try
-
-                if hostname_regex is None:
-                    # No regex is given, so we'll take the first one
-                    self.__log_debug( "Keeping head node URL: {}".format( url_str ) )
-                    do_add = True
-                else:
-                    # Check if this URL matches the given regex
-                    do_add = re.match( hostname_regex, url.host )
-                    do_add = (do_add is not None)
-                    if do_add:
-                        self.__log_debug( "Keeping matching head node URL: {}".format( url_str ) )
-                    else:
-                        self.__log_debug( "Skipping non-matching head node URL: {}".format( url_str ) )
-                # end if
-
-                if ( do_add ):
-                    # Found a match (whether a regex is given or not)
-                    ha_ring_head_node_urls.append( url )
-                    found = True
-                    break
-                # end if
-            # end for
-
-            if not found:
-                # No eligible hostname found!
-                if (hostname_regex is not None):
-                    # The reason we don't have a URL is because it didn't
-                    # match the given regex
-                    msg = ("No matching IP/hostname found for cluster with head "
-                           "node URLs {} (given hostname regex {})"
-                           "".format( ha_ring_head_nodes_url_list,
-                                      hostname_regex.pattern ) )
-                    raise GPUdbHostnameRegexFailureException( msg )
-                # end if
-
-                # We couldn't find it for some other reason
-                raise GPUdbException("No matching IP/hostname found "
-                                     "for cluster with head node URLs {}"
-                                     "".format( ha_ring_head_nodes_url_list ) )
+        for alternate in rest:
+            if ( self.__get_index_of_cluster_containing_node( alternate.host ) != -1 ):
+                self.__log_debug( "Ring peer did not answer at {}; its address {} is a known cluster's and is not tried"
+                                  "".format( str(first), str(alternate) ) )
+                continue
             # end if
+
+            self.__log_debug( "Ring peer did not answer at {}; trying it at {}".format( str(first), str(alternate) ) )
+            try:
+                is_running, ha_status = self.__get_system_running_status( alternate, quick_check = False )
+                if not is_running:
+                    continue
+                # end if
+                sys_props = self.__get_system_properties( alternate )
+            except GPUdbException as ex:
+                self.__log_debug( "Ring peer did not answer at {} either: {}"
+                                  "".format( str(alternate), GPUdbException.stringify_exception( ex ) ) )
+                continue
+            # end try
+
+            # Answering is not being that peer:  an address that several
+            # clusters are advertised at may reach one that is already
+            # known.  What answers there is taken for the peer unless it
+            # reports what a known cluster reports of itself.
+            if ( alternate.host in shared ):
+                signature = _address_resolution.cluster_identity_signature( sys_props )
+                if signature and any(
+                        ( _address_resolution.cluster_identity_signature( known.system_properties ) == signature )
+                        for known in self.__cluster_info ):
+                    self.__log_debug( "A known cluster answers at {}; not taken for the ring peer at {}"
+                                      "".format( str(alternate), str(first) ) )
+                    continue
+                # end if
+            # end if
+
+            return ( alternate, ha_status, sys_props )
         # end for
 
-        return ha_ring_head_node_urls
-    # end __get_ha_ring_head_node_urls
-
+        return None
+    # end __get_answering_alternate
 
 
     def __increment_num_cluster_switches( self ):
@@ -9562,6 +10168,49 @@ class GPUdb(object):
 
         return [ cluster.head_rank_url for cluster in self.__cluster_info ]
     # end get_head_node_urls
+
+
+    class _RingTrip( object ):
+        """The fail-overs one caller operation may make:  one trip round the
+        ring, from where the operation began.  A request sent through the
+        connection, a batch of an ingestor, a lookup or one page of one each
+        start a trip and hand it to every fail-over made on their behalf, so
+        that the operation tries each cluster at most once--counting the
+        fail-overs other operations made meanwhile, since the ring was walked
+        either way--and then reports, with the causes met on the clusters
+        tried, the first first.  A trip started afresh at each round would
+        count nothing:  an operation whose every round began a new trip
+        failed over without end.
+        """
+
+        def __init__( self, origin, start ):
+            # The cluster the operation began on; a walk that returns here is spent
+            self.origin = origin
+            # The connection's switch count when the operation began
+            self.start = start
+            # The causes met on the clusters tried, in the order met
+            self.__causes = []
+        # end __init__
+
+        def met( self, cause ):
+            """Records a cause met on a cluster, after those met before it."""
+            self.__causes.append( str( cause ) )
+        # end met
+
+        def causes_met( self ):
+            """The causes met so far, the first first, for a report."""
+            return "; then ".join( self.__causes )
+        # end causes_met
+    # end class _RingTrip
+
+
+    def _start_ring_trip( self ):
+        """Starts a ring trip for an operation beginning now, on the current
+        cluster; see :class:`GPUdb._RingTrip`.
+        """
+        return GPUdb._RingTrip( self.get_url( stringified = False ),
+                                self.get_num_cluster_switches() )
+    # end _start_ring_trip
 
 
     def get_num_cluster_switches( self ):
@@ -11147,15 +11796,13 @@ class GPUdb(object):
 
         # We need to send the request to the database server head node
         url = self.get_url( stringified = False )
-        original_url = url
+        # The request's ring trip:  where it began and the switch count then,
+        # so that the fail-overs made on its behalf, and those other threads
+        # make meanwhile, are counted from the request's start rather than
+        # from each attempt
+        trip = self._start_ring_trip()
 
         while True:
-            # We need a snapshot of the current state re: HA failover.  When
-            # multiple threads work on this object, we'll need to know how
-            # many times we've switched clusters *before* attempting another
-            # request submission.
-            current_cluster_switch_count = self.get_num_cluster_switches()
-
             try:
                 response = self.__submit_request( endpoint,
                                                   request_body,
@@ -11178,18 +11825,19 @@ class GPUdb(object):
                                   "".format( endpoint, str(url), str(ex ) ) )
                 # Handle our special exit exception
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), str(ex) ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url ) ) )
                 except GPUdbHAUnavailableException as ha_ex:
-                    # We've now tried all the HA clusters and circled back
-                    # Get the original cause to propagate to the user
-                    error_message  = ("{orig}; {new}".format( orig = str(ex),
-                                                              new  = str(ha_ex) ) )
+                    # Every cluster has been tried on the request's behalf;
+                    # report the causes met on them, the first first
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 except GPUdbFailoverDisabledException as ha_ex:
                     # Failover is disabled; return the original cause
-                    error_message  = ("{orig}; {new}".format( orig = str(ex),
-                                                              new  = str(ha_ex) ) )
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 # end try
             except GPUdbException as ex:
@@ -11204,18 +11852,19 @@ class GPUdb(object):
                                   "".format( endpoint, str(url), orig_ex_str ) )
                 # And other random exceptions probably are also connection errors
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), orig_ex_str ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url) ) )
                 except GPUdbHAUnavailableException as ha_ex:
-                    # We've now tried all the HA clusters and circled back
-                    # Get the original cause to propagate to the user
-                    error_message  = ("{orig}; {new}".format( orig = orig_ex_str,
-                                                              new  = str(ha_ex) ) )
+                    # Every cluster has been tried on the request's behalf;
+                    # report the causes met on them, the first first
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 except GPUdbFailoverDisabledException as ha_ex:
                     # Failover is disabled; return the original cause
-                    error_message  = ("{orig}; {new}".format( orig = orig_ex_str,
-                                                              new  = str(ha_ex) ) )
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 # end try
             # end try
@@ -11321,15 +11970,13 @@ class GPUdb(object):
 
         # We need to send the request to the database server head node
         url = self.get_url( stringified = False )
-        original_url = url
+        # The request's ring trip:  where it began and the switch count then,
+        # so that the fail-overs made on its behalf, and those other threads
+        # make meanwhile, are counted from the request's start rather than
+        # from each attempt
+        trip = self._start_ring_trip()
 
         while True:
-            # We need a snapshot of the current state re: HA failover.  When
-            # multiple threads work on this object, we'll need to know how
-            # many times we've switched clusters *before* attempting another
-            # request submission.
-            current_cluster_switch_count = self.get_num_cluster_switches()
-
             try:
                 response = self.__submit_request_json_without_body( endpoint,
                                                   url = url,
@@ -11347,18 +11994,19 @@ class GPUdb(object):
                                   "".format( endpoint, str(url), str(ex ) ) )
                 # Handle our special exit exception
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), str(ex) ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url ) ) )
                 except GPUdbHAUnavailableException as ha_ex:
-                    # We've now tried all the HA clusters and circled back
-                    # Get the original cause to propagate to the user
-                    error_message  = ("{orig}; {new}".format( orig = str(ex),
-                                                              new  = str(ha_ex) ) )
+                    # Every cluster has been tried on the request's behalf;
+                    # report the causes met on them, the first first
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 except GPUdbFailoverDisabledException as ha_ex:
                     # Failover is disabled; return the original cause
-                    error_message  = ("{orig}; {new}".format( orig = str(ex),
-                                                              new  = str(ha_ex) ) )
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 # end try
             except GPUdbException as ex:
@@ -11373,18 +12021,19 @@ class GPUdb(object):
                                   "".format( endpoint, str(url), orig_ex_str ) )
                 # And other random exceptions probably are also connection errors
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), orig_ex_str ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url) ) )
                 except GPUdbHAUnavailableException as ha_ex:
-                    # We've now tried all the HA clusters and circled back
-                    # Get the original cause to propagate to the user
-                    error_message  = ("{orig}; {new}".format( orig = orig_ex_str,
-                                                              new  = str(ha_ex) ) )
+                    # Every cluster has been tried on the request's behalf;
+                    # report the causes met on them, the first first
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 except GPUdbFailoverDisabledException as ha_ex:
                     # Failover is disabled; return the original cause
-                    error_message  = ("{orig}; {new}".format( orig = orig_ex_str,
-                                                              new  = str(ha_ex) ) )
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 # end try
             # end try
@@ -11505,15 +12154,13 @@ class GPUdb(object):
 
         # We need to send the request to the database server head node
         url = self.get_url( stringified = False )
-        original_url = url
+        # The request's ring trip:  where it began and the switch count then,
+        # so that the fail-overs made on its behalf, and those other threads
+        # make meanwhile, are counted from the request's start rather than
+        # from each attempt
+        trip = self._start_ring_trip()
 
         while True:
-            # We need a snapshot of the current state re: HA failover.  When
-            # multiple threads work on this object, we'll need to know how
-            # many times we've switched clusters *before* attempting another
-            # request submission.
-            current_cluster_switch_count = self.get_num_cluster_switches()
-
             try:
                 response = self.__submit_request_json( endpoint,
                                                   request_body,
@@ -11532,18 +12179,19 @@ class GPUdb(object):
                                   "".format( endpoint, str(url), str(ex ) ) )
                 # Handle our special exit exception
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), str(ex) ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url ) ) )
                 except GPUdbHAUnavailableException as ha_ex:
-                    # We've now tried all the HA clusters and circled back
-                    # Get the original cause to propagate to the user
-                    error_message  = ("{orig}; {new}".format( orig = str(ex),
-                                                              new  = str(ha_ex) ) )
+                    # Every cluster has been tried on the request's behalf;
+                    # report the causes met on them, the first first
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 except GPUdbFailoverDisabledException as ha_ex:
                     # Failover is disabled; return the original cause
-                    error_message  = ("{orig}; {new}".format( orig = str(ex),
-                                                              new  = str(ha_ex) ) )
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 # end try
             except GPUdbException as ex:
@@ -11558,18 +12206,19 @@ class GPUdb(object):
                                   "".format( endpoint, str(url), orig_ex_str ) )
                 # And other random exceptions probably are also connection errors
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), orig_ex_str ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url) ) )
                 except GPUdbHAUnavailableException as ha_ex:
-                    # We've now tried all the HA clusters and circled back
-                    # Get the original cause to propagate to the user
-                    error_message  = ("{orig}; {new}".format( orig = orig_ex_str,
-                                                              new  = str(ha_ex) ) )
+                    # Every cluster has been tried on the request's behalf;
+                    # report the causes met on them, the first first
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 except GPUdbFailoverDisabledException as ha_ex:
                     # Failover is disabled; return the original cause
-                    error_message  = ("{orig}; {new}".format( orig = orig_ex_str,
-                                                              new  = str(ha_ex) ) )
+                    error_message  = ("{causes}; {new}".format( causes = trip.causes_met(),
+                                                                new    = str(ha_ex) ) )
                     raise GPUdbException( error_message, True )
                 # end try
             # end try
@@ -11897,8 +12546,8 @@ class GPUdb(object):
             if cluster is None:
                 return False
 
-            # With auto-discovery off -- set by the user, or by the connection
-            # itself on failing to discover -- the cluster is used through its
+            # With auto-discovery off -- the user's setting, and nothing the
+            # connection sets for itself -- the cluster is used through its
             # head node alone, and no rank is probed: resolving and reaching
             # the ranks here would turn multi-head on behind that setting, on
             # the first worker list, or on a failover or a fail-back.  The
@@ -11919,14 +12568,44 @@ class GPUdb(object):
             # those are still probed rather than inherited as good.
             probe_decided = False
             available     = False
+            # The ranks that answered on none of their addresses, each with
+            # the addresses tried
+            unreachable   = []
+            # The addresses the server gives for its head rank, where the
+            # head rank answered at none of them
+            silent_head_addresses = None
+            # What the hostname regex rejected, where it left a rank with
+            # no address
+            regex_failure = None
             try:
                 properties = self.__get_system_properties( cluster.head_rank_url )
-                worker_urls, available = _address_resolution.resolve_worker_rank_urls(
+                # First, in every probe:  the head rank's own addresses.  The
+                # ranks' come from the same network, so where none of those
+                # answers no rank is tried, and where one answers the ranks
+                # decide.  A cluster found so before is found again or not
+                # by this probe, never by what an earlier one concluded.
+                head_answers, head_addresses = _address_resolution.check_head_rank_address(
                     properties,
-                    self.options.hostname_regex,
                     cluster.head_rank_url,
-                    lambda url: self.__is_system_running( url, quick_check = True ),
+                    self.options.hostname_regex,
+                    self.__is_rank_reachable,
                     self.__get_system_properties )
+                if head_answers:
+                    worker_urls, available = _address_resolution.resolve_worker_rank_urls(
+                        properties,
+                        self.options.hostname_regex,
+                        cluster.head_rank_url,
+                        lambda url: self.__is_system_running( url, quick_check = True ),
+                        self.__get_system_properties,
+                        unreachable )
+                else:
+                    silent_head_addresses = head_addresses
+                probe_decided = True
+            except GPUdbHostnameRegexFailureException as ex:
+                # The properties were read, and the pattern rejects every
+                # address of a rank:  that is known, and is this cluster's
+                # alone
+                regex_failure = GPUdbException.stringify_exception( ex )
                 probe_decided = True
             except Exception as ex:
                 self.__log_debug( "Could not refresh worker addresses for cluster <{}>: {}"
@@ -11934,28 +12613,70 @@ class GPUdb(object):
                 worker_urls = cluster.multihead_snapshot.worker_rank_urls
             # end try
 
+            # A cluster whose worker ranks have all been removed:  the places
+            # are kept, and there is no rank to send to
+            no_live_worker = bool( worker_urls ) and all( (url is None) for url in worker_urls )
+
             # Why multi-head is not available, where it is not, for the warning
             advertises_none = False
-            if not worker_urls:
+            # Whether it is something to warn of on every arrival:  the
+            # cluster offers multi-head, and this client cannot use it
+            warn_on_arrival = False
+            if regex_failure is not None:
+                available       = False
+                worker_urls     = []
+                warn_on_arrival = True
+                reason = ( "the hostname regex <{}> leaves one of its ranks with no address ({}); "
+                           "the fix is in the addresses the server advertises or in the pattern"
+                           "".format( self.options.hostname_regex.pattern, regex_failure ) )
+            elif silent_head_addresses is not None:
+                available       = False
+                warn_on_arrival = True
+                reason = ( "it was reached at <{}>, but its head rank answers at none of the "
+                           "addresses the server gives for it ({}), and the addresses of its "
+                           "worker ranks are given the same way"
+                           "".format( str( cluster.head_rank_url ),
+                                      ", ".join( "<{}>".format( str( address ) )
+                                                 for address in silent_head_addresses ) ) )
+            elif no_live_worker:
+                available = False
+                reason    = "it has no worker rank"
+            elif not worker_urls:
                 available = False
                 enabled_at_server = ( probe_decided
                                       and (properties.get( _address_resolution.ENABLE_MULTI_HEAD, "" ).upper() == "TRUE") )
-                if enabled_at_server:
+                rank_without_address = ( _address_resolution.describe_rank_without_address( properties )
+                                         if enabled_at_server else None )
+                if rank_without_address:
+                    # A live rank with no address that can be used at all;
+                    # reported as the absence of every address is
+                    advertises_none = True
+                    reason = rank_without_address
+                elif enabled_at_server:
                     # Multi-head is on at the server, so the four worker
                     # address properties should be there; their absence is
                     # something unexpected, reported rather than worked around
                     advertises_none = True
                     reason = ( "it advertises no worker rank addresses although multi-head "
                                "is enabled at the server (no {})".format( _address_resolution.SERVER_URLS ) )
-                else:
+                elif probe_decided:
                     reason = "multi-head is off at the server"
+                else:
+                    reason = "its system properties could not be read"
+                warn_on_arrival = advertises_none
             else:
+                warn_on_arrival = True
                 if not probe_decided:
                     # Fell back to the addresses already held, which carry no
                     # candidates to search: probe them as they are
-                    available = all( self.__is_system_running( url, quick_check = True )
-                                     for url in worker_urls if url is not None )
+                    for rank, url in enumerate( worker_urls, 1 ):
+                        if (url is not None) and (not self.__is_system_running( url, quick_check = True )):
+                            unreachable.append( ( rank, [ str( url ) ] ) )
+                    # end for
+                    available = (not unreachable)
                 reason = "its worker addresses are not reachable from this client"
+                if unreachable:
+                    reason += " ({})".format( _address_resolution.describe_unreachable_ranks( unreachable ) )
             # end if
 
             # The single publication: a new instance carries the addresses
@@ -11964,14 +12685,17 @@ class GPUdb(object):
             cluster.multihead_snapshot = GPUdb.MultiHeadSnapshot( worker_urls, available )
             # This arrival's probe is done.  Cleared after the publication, so
             # a thread that sees the marker clear sees the snapshot with it.
+            # A probe that could read nothing of the cluster and had no list
+            # to go by has decided nothing:  the probe stays owed, and is
+            # made again for the next multi-head object that asks.
             first_probe_of_arrival = cluster.probe_owed
-            cluster.probe_owed = False
+            cluster.probe_owed = (not probe_decided) and (not worker_urls)
 
-            # Announced once, with the reason: on the transition, as a
-            # cluster already known to be degraded is reported when a switch
-            # lands on it; and, for a server that says multi-head is on but
-            # advertises no addresses, on the arrival's first probe
-            if (not available) and (was_available or (advertises_none and first_probe_of_arrival)):
+            # Announced once, with the reason:  on the transition; and, for
+            # a cluster that offers multi-head where this client cannot use
+            # it, on the first probe of each arrival, the one made while
+            # connecting included
+            if (not available) and (was_available or (warn_on_arrival and first_probe_of_arrival)):
                 self.__log_warn( "Multi-head operations are not available on cluster <{}>: {}.  "
                                  "Operations will use the head node only."
                                  "".format( str( cluster.head_rank_url ), reason ) )
@@ -12001,7 +12725,8 @@ class GPUdb(object):
         question rather than a command: the caller says what it observed, and
         the connection decides what that costs.  Arriving at a cluster probes
         it, in a failover or a fail-back, and every object that then asks gets
-        that same result rather than repeating the work.
+        that same result rather than repeating the work -- unless that probe
+        could read nothing of the cluster, in which case it is made again.
 
         Parameters:
             topology_may_have_moved (bool)
@@ -12030,7 +12755,8 @@ class GPUdb(object):
         case is one read of the marker, cleared by the switching thread's
         probe; otherwise the caller contends on the probe lock and re-checks,
         so it either waits out that probe or, having got there first,
-        performs the one this arrival owed.
+        performs the one this arrival owed.  A probe that could read nothing
+        of the cluster leaves itself owed, and is made again here.
         """
         cluster = self.__get_current_cluster_info()
         if (cluster is None) or (not cluster.probe_owed):
@@ -12108,7 +12834,7 @@ class GPUdb(object):
     # end __drop_pooled_connections_in_child
 
 
-    def __switch_url( self, old_url, old_num_cluster_switches ):
+    def __switch_url( self, failed_url, trip ):
         """Switches the HA ring cluster, as :meth:`__select_failover_cluster`
         does, and probes the cluster arrived at for multi-head.  Once per
         switch rather than once per multi-head object, and for every switch,
@@ -12125,18 +12851,23 @@ class GPUdb(object):
 
         Parameters and the return value are :meth:`__select_failover_cluster`'s.
         """
-        switched_to, switched_here = self.__select_failover_cluster( old_url, old_num_cluster_switches )
+        switched_to, switched_here = self.__select_failover_cluster( failed_url, trip )
         if switched_here:
             self._probe_current_cluster_multihead()
         return switched_to
     # end __switch_url
 
 
-    def __select_failover_cluster( self, old_url, old_num_cluster_switches ):
-        """Switches the URL of the HA ring cluster.  Check if we've circled back to
-        the old URL.  If we've circled back to it, then re-shuffle the list of
-        indices so that the next time, we pick up HA clusters in a different random
-        manner and throw an exception.
+    def __select_failover_cluster( self, failed_url, trip ):
+        """Switches the URL of the HA ring cluster for an operation whose
+        request failed on `failed_url`, within the operation's ring trip
+        (:class:`GPUdb._RingTrip`).  Refuses once the trip is spent--the
+        fail-overs since it began, this operation's and others', reach one
+        fewer than the ring has clusters, so every cluster has been tried--or
+        once no usable cluster is left short of the one the trip began on.
+        On either, the list of indices is re-shuffled, so that the next time
+        the HA clusters are picked up in a different random manner, and the
+        refusal raised.
 
         Thread-safe: the ring walk is made under the
         URL lock, and a cluster another thread has already switched to is
@@ -12144,22 +12875,26 @@ class GPUdb(object):
         found usable.
 
         Parameters:
-            old_url (GPUdb.URL)
-                The head rank :class:`GPUdb.URL` in use at the time of the
-                failover that initiated this switch
-            old_num_cluster_switches (int)
-                The total number of cluster switches that have occurred up to
-                the moment before this thread's switch was initiated; this will
-                be used to determine whether another thread is already trying to
-                fail over to the next cluster and that this thread should stand
-                down
+            failed_url (GPUdb.URL)
+                The head rank :class:`GPUdb.URL` the operation's request just
+                failed on; a connection found elsewhere was moved by another
+                thread, and is adopted once found usable
+            trip (GPUdb._RingTrip or int)
+                The operation's trip:  where it began and the switch count
+                then, against which the fail-overs since are counted.  A
+                switch count alone is a fail-over made on the caller's own
+                behalf, with `failed_url` as both where it failed and where
+                its trip began.
         Returns:
             The next cluster head rank :class:`GPUdb.URL` to try, and whether
             this thread performed the switch (False where it adopted one
             another thread had already made)
         """
-        self.__log_debug( "Attempting to switch URLs, from: {}; original failing URL: {}"
-                          "".format( self.get_url(), str(old_url) ) )
+        if not isinstance( trip, GPUdb._RingTrip ):
+            trip = GPUdb._RingTrip( failed_url, trip )
+
+        self.__log_debug( "Attempting to switch URLs, from: {}; failing URL: {}; the operation began on {}"
+                          "".format( self.get_url(), str(failed_url), str(trip.origin) ) )
 
         # The user may disable failover altogether
         if self.__disable_failover:
@@ -12174,34 +12909,51 @@ class GPUdb(object):
                 raise GPUdbHAUnavailableException("Only one cluster in ring; HA failover unavailable")
             # end if
 
-            # Get how many more times other threads have switched clusters
-            # since the caller called this function.  If the situation is:
+            # How many times the connection has switched clusters since the
+            # operation's trip began, on its behalf or any other thread's.
+            # If the situation is:
             #
+            # count >= ring size - 1 -> every cluster has been tried on the
+            #                          operation's behalf, by this thread or
+            #                          any other; raise, rather than make a
+            #                          fail-over to a cluster the trip has
+            #                          tried, or send once more where the
+            #                          connection happens to be
             # count = 0             -> the calling thread is the first to get
             #                          here; switch to the next cluster
-            # 0 < count < ring size -> another thread is either in the process
-            #                          of switching clusters or has switched to
-            #                          a working one; use the new current one
-            # count >= ring size    -> another thread has already tried all
-            #                          failover clusters; throw exception
+            # count > 0, elsewhere  -> another thread has switched clusters
+            #                          since the request was sent; use the
+            #                          new current one, if it is usable
             count_cluster_switches_since_invocation = (self.get_num_cluster_switches()
-                                                       - old_num_cluster_switches)
-
-            # Check if another thread has tried all the clusters in the HA ring
+                                                       - trip.start)
             ha_ring_size = self.__get_ha_ring_size()
-            have_switched_clusters_across_the_ring = ( count_cluster_switches_since_invocation
-                                                       >= ha_ring_size )
             self.__log_debug( "Cluster fail-over attempts across all threads vs. total clusters in ring: {} vs. {}"
                               "".format( count_cluster_switches_since_invocation, ha_ring_size ) )
-            if ( have_switched_clusters_across_the_ring ):
-                all_head_rank_urls = [ str(cluster.head_rank_url) for cluster in self.all_cluster_info ]
-                raise GPUdbHAUnavailableException("Fail-over attempted as many times as clusters in the ring; URLs attempted: {}"
+
+            # The trip is spent once the fail-overs since it began, this
+            # thread's and others', reach one fewer than the ring has
+            # clusters:  every cluster has been tried on the operation's
+            # behalf.  Refused before looking at where the connection is, so
+            # that a spent trip makes no further send, not even to a cluster
+            # another thread has just moved the connection to.
+            if ( count_cluster_switches_since_invocation >= (ha_ring_size - 1) ):
+                self.__log_debug( "Every cluster has been tried since the operation began on {}; "
+                                  "randomizing URLs and throwing exception".format( str(trip.origin) ) )
+                # Re-shuffle and set the index counter to zero, as a walk that
+                # found no usable cluster does, so that the next operation
+                # begins where the ring order says
+                self.__randomize_clusters()
+                all_head_rank_urls = [ str(cluster.head_rank_url) for cluster in self.__cluster_info ]
+                raise GPUdbHAUnavailableException("Every cluster in the ring has been tried; no clusters available for fail-over among these: {}"
                                                   "".format( all_head_rank_urls ) )
             # end if
 
-            # Check if another thread beat us to switching the URL
+            # Check if another thread beat us to switching the URL, within a
+            # trip that is not spent:  the operation has not been sent to the
+            # cluster the connection is now on, and adopting it makes no
+            # fail-over.
             curr_url = self.get_url( stringified = False )
-            if ( (curr_url != old_url)
+            if ( (curr_url != failed_url)
                  and (count_cluster_switches_since_invocation > 0) ):
                 # Another thread must have already switched the URL; adopt the
                 # new current one -- but only once it is known to be usable.
@@ -12234,17 +12986,20 @@ class GPUdb(object):
             # queries/DML ("Unavailable: Draining HA queue") and thrash.
             # quick_check keeps the per-hop status call fast.
             #
-            # The walk is at most one trip around the ring: it ends on circling
-            # back to the original URL, and the step limit ends it even should that
-            # URL no longer be in the ring.
+            # The walk is what is left of the operation's one trip around the
+            # ring:  a trip that already holds one fail-over fewer than the
+            # ring has clusters is spent, every cluster having been tried, and
+            # no step is made; and the walk stops short of the cluster the
+            # trip began on, which was tried first.
             found_usable_cluster = False
-            for _ in range( ha_ring_size ):
+            steps_left = (ha_ring_size - 1) - count_cluster_switches_since_invocation
+            for _ in range( max( steps_left, 0 ) ):
                 # This thread is the first one here--select the next cluster to use
                 # during this HA failover
                 self.__select_next_cluster()
 
                 curr_url = self.get_url( stringified = False )
-                if ( curr_url == old_url ):
+                if ( curr_url == trip.origin ):
                     break
                 # end if
 
@@ -12255,17 +13010,22 @@ class GPUdb(object):
             # end for
 
             if not found_usable_cluster:
-                # We've circled back; shuffle the indices again so that future
-                # requests go to a different randomly selected cluster, but also
-                # let the caller know that we've circled back
-                self.__log_debug( "Current URL is the same as the original URL: {}; randomizing URLs and throwing exception"
-                                  "".format( str(old_url)) )
+                # Every cluster has been tried; shuffle the indices again so
+                # that future requests go to a different randomly selected
+                # cluster, but also let the caller know
+                self.__log_debug( "Every cluster has been tried since the operation began on {}; "
+                                  "randomizing URLs and throwing exception"
+                                  "".format( str(trip.origin)) )
                 # Re-shuffle and set the index counter to zero
                 self.__randomize_clusters()
+                # The connection is on the first cluster again, by no
+                # fail-over:  an arrival all the same, which owes its probe
+                # before a worker list is built from what an earlier visit
+                # found
+                self.__mark_arrival_owes_probe()
 
-                # Let the user know that we've circled back
                 all_head_rank_urls = [ str(cluster.head_rank_url) for cluster in self.__cluster_info ]
-                raise GPUdbHAUnavailableException("Circled back to original URL; no clusters available for fail-over among these: {}"
+                raise GPUdbHAUnavailableException("Every cluster in the ring has been tried; no clusters available for fail-over among these: {}"
                                                   "".format( all_head_rank_urls ) )
             # end if
 
@@ -12276,7 +13036,7 @@ class GPUdb(object):
                     self.poller_service = _FailbackPollerService(self, self.options.failback_options)
                 self.poller_service.start()
 
-            # Haven't circled back to the old URL; so return the new one
+            # A usable cluster the trip has not tried; so return it
             self.__log_debug( "Switched to fail-over URL: {}".format( self.get_url() ) )
             # An arrival on this cluster: it owes the probe __switch_url()
             # makes once the URL lock is released
@@ -13491,9 +14251,9 @@ class GPUdb(object):
             response = self.__get_current_http_fast_connection().get(full_url, headers=headers,
                                                                      timeout=self.__request_timeout(timeout))
         except (ssl.SSLError, requests.exceptions.SSLError) as ex:
-            # A failed certificate check, not a dead server, as for requests
-            msg = f"Unable to execute SSL handshake with '{url.url}' due to: {GPUdbException.stringify_exception(ex)}"
-            raise GPUdbUnauthorizedAccessException(self.__SSL_ERROR_MESSAGE_TEMPLATE.format(msg))
+            # A failed certificate check, not a dead server, as for requests;
+            # unless the server cut the handshake off, which is one
+            self.__raise_for_tls_failure( url, ex )
 
         # Get the response content, decoding it if needed
         raw_data = response.content
@@ -13512,13 +14272,13 @@ class GPUdb(object):
         :meth:`ping`.
         """
         url = self.get_url( stringified = False )
-        original_url = url
+        # The request's ring trip:  where it began and the switch count then,
+        # so that the fail-overs made on its behalf, and those other threads
+        # make meanwhile, are counted from the request's start rather than
+        # from each attempt
+        trip = self._start_ring_trip()
 
         while True:
-            # The cluster switches so far, so that a switch another thread
-            # makes meanwhile is not taken for this one's
-            current_cluster_switch_count = self.get_num_cluster_switches()
-
             try:
                 ( status_code, response ) = self.__ping_url( url, timeout )
                 if status_code in self.__http_response_triggering_failover:
@@ -13531,12 +14291,13 @@ class GPUdb(object):
                 self.__log_debug( "Got exception when pinging {}: {}; switch URL..."
                                   "".format( str(url), orig_ex_str ) )
                 try:
-                    url = self.__switch_url( original_url, current_cluster_switch_count )
+                    trip.met( "{}: {}".format( str(url), orig_ex_str ) )
+                    url = self.__switch_url( url, trip )
                     self.__log_debug( "Switched to {}".format( str(url) ) )
                 except (GPUdbHAUnavailableException, GPUdbFailoverDisabledException) as ha_ex:
                     # Every cluster has been tried, or failover is disabled;
-                    # give the original cause too
-                    raise GPUdbException( "{}; {}".format( orig_ex_str, str( ha_ex ) ), True )
+                    # give the causes met, the first first
+                    raise GPUdbException( "{}; {}".format( trip.causes_met(), str( ha_ex ) ), True )
                 continue
 
             if response != C._KINETICA_IS_RUNNING:
@@ -22153,7 +22914,7 @@ class GPUdb(object):
                 * **sql_session_idle_timeout** --
                   Number of minutes after its last request that a client
                   session is automatically dropped, along with its session temp
-                  tables (tables named #name in SQL).  Use 0 to keep sessions
+                  tables (tables named "#name" in SQL).  Use 0 to keep sessions
                   until they are explicitly dropped with
                   :meth:`GPUdb.drop_session`. The default value is '60'. The
                   minimum allowed value is '0'.
@@ -22790,7 +23551,9 @@ class GPUdb(object):
                   [DEPRECATED]  Please use *add_column_expression* instead.
 
                 * **rename_column** --
-                  When changing a column, specify new column name.
+                  When changing a column, specify new column name. The new name
+                  must differ from the column's current name and must not be
+                  the name of any existing column of the table.
 
                 * **validate_change_column** --
                   When changing a column, validate the change before applying
@@ -22963,12 +23726,14 @@ class GPUdb(object):
                 the same table. Each request is a map that includes
                 'column_name', 'action' and the options specific for the
                 action. Note that the same options as in alter table requests
-                but in the same map as the column name and the action. For
-                example:
-                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column',
-                'type':'int','default_value':'1'}]. The user can provide a
-                single element (which will be automatically promoted to a list
-                internally) or a list.
+                but in the same map as the column name and the action. A column
+                added or renamed in the request cannot take the name of a
+                column the table already has, even one that another change in
+                the same request deletes or renames. For example:
+                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column',
+                'column_type':'int','column_default_value':'1'}]. The user can
+                provide a single element (which will be automatically promoted
+                to a list internally) or a list.
 
             options (dict of str to str)
                 Optional parameters.
@@ -23000,10 +23765,12 @@ class GPUdb(object):
                 the same table. Each request is a map that includes
                 'column_name', 'action' and the options specific for the
                 action. Note that the same options as in alter table requests
-                but in the same map as the column name and the action. For
-                example:
-                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column',
-                'type':'int','default_value':'1'}].
+                but in the same map as the column name and the action. A column
+                added or renamed in the request cannot take the name of a
+                column the table already has, even one that another change in
+                the same request deletes or renames. For example:
+                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column',
+                'column_type':'int','column_default_value':'1'}].
 
             info (dict of str to str)
                 Additional information.
@@ -23336,7 +24103,9 @@ class GPUdb(object):
 
             table_names (list of str)
                 List of tables to modify. An asterisk changes the system
-                settings. The user can provide a single element (which will be
+                settings, which a table takes when it is created, and the
+                settings of every table whose settings were not set for that
+                table. The user can provide a single element (which will be
                 automatically promoted to a list internally) or a list.
 
             options (dict of str to str)
@@ -23369,8 +24138,9 @@ class GPUdb(object):
 
                 * **flush_frequency** --
                   Specifies how frequently WAL entries are written with
-                  background sync. This is a global setting and can only be
-                  used with the system {options.table_names} specifier '*'.
+                  background sync. This is a global setting, which applies to
+                  every table, and can only be used with the system
+                  {options.table_names} specifier '*'.
 
                 * **checksum** --
                   If *true* each entry will be checked against a protective
@@ -23383,8 +24153,11 @@ class GPUdb(object):
                   The default value is 'true'.
 
                 * **override_non_default** --
-                  If *true* tables with unique WAL settings will be overridden
-                  when applying a system level change.
+                  If *true* a system-level change also changes the tables whose
+                  settings were set for that table, by this endpoint or by a
+                  WAL option when the table was created. Those tables stay
+                  marked as set for the table, so a later system-level change
+                  without this option still leaves them alone.
                   Allowed values are:
 
                   * true
@@ -23393,9 +24166,9 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **restore_system_settings** --
-                  If *true* tables with unique WAL settings will be reverted to
-                  the current global settings. Cannot be used in conjunction
-                  with any other option.
+                  If *true* the tables take the current system settings, and
+                  later system-level changes reach them again. Cannot be used
+                  in conjunction with any other option.
                   Allowed values are:
 
                   * true
@@ -23408,6 +24181,7 @@ class GPUdb(object):
                   configuration will be written to disk upon successful
                   application of this request. This will commit the changes
                   from this request and any additional in-memory modifications.
+                  The settings of the tables are saved regardless.
                   Allowed values are:
 
                   * true
@@ -23594,12 +24368,42 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **truncate_strings** --
                   If set to *true*, it allows inserting longer strings into
@@ -24087,7 +24891,7 @@ class GPUdb(object):
 
                 * **context** --
                   `Context(s)
-                  <../../../../sql-gpt/concepts/#sql-gpt-context>`__.
+                  <../../../../sql/sqlgpt/#data-annotation-contexts>`__.
 
                 * **credential** --
                   `Credential(s) <../../../../concepts/credentials/>`__.
@@ -24207,6 +25011,14 @@ class GPUdb(object):
                   * false
 
                   The default value is 'false'.
+
+                * **max_concurrency** --
+                  Maximum number of file operations run at once on each rank,
+                  divided among the rank's TOMs, each of which runs at least 4.
+                  The default is not to limit them beyond the database's own
+                  concurrency. Note that thread allocation may also be limited
+                  by resource group limits, or system load. The default value
+                  is '-1'.
 
                 * **max_incremental_backups_to_keep** --
                   Maximum number of incremental snapshots to keep. The default
@@ -27370,12 +28182,42 @@ class GPUdb(object):
                   <../../../../config/#config-main-external-files>`__.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **poll_interval** --
                   If *true*, the number of seconds between attempts to load
@@ -28138,6 +28980,13 @@ class GPUdb(object):
                 * **uuid** --
                   Valid only for 'string' columns.  It represents an uuid data
                   type. Internally, it is stored as a 128-bit integer.
+
+                * **hash** --
+                  Valid only for 'string' columns.  It represents a 128-bit
+                  hash, such as the result of ki_hash().  Values are written as
+                  exactly 32 hex digits, most significant byte first, with no
+                  prefix; in an expression a hash is written as 0x followed by
+                  the 32 hex digits.  Internally, it is stored as 16 bytes.
 
                 * **decimal** --
                   Valid only for 'string' columns.  It represents a SQL type
@@ -29475,6 +30324,18 @@ class GPUdb(object):
 
                   The default value is 'false'.
 
+                * **max_concurrency** --
+                  Maximum number of file operations run at once, across all of
+                  the backups being dropped. The default is half of the
+                  database's internal backup threads, up to 16; on Amazon S3
+                  the default is 4, as S3 limits the request rate per key
+                  prefix and more deletions at once are throttled. A larger
+                  value is capped at the database's internal backup threads.
+                  Stores that delete one object per request, such as Google
+                  Cloud Storage, delete faster with a larger value. Note that
+                  thread allocation may also be limited by resource group
+                  limits, or system load. The default value is '-1'.
+
                 * **no_error_if_not_exists** --
                   Whether or not to suppress the error if the specified backup
                   does not exist.
@@ -29812,7 +30673,7 @@ class GPUdb(object):
     def drop_session( self, options = {} ):
         """Ends the client session named by the X-Kinetica-Session HTTP header
         of this request, dropping every session temp table (a table created in
-        SQL as #name) that belongs to it.  Objects outside the session that
+        SQL as "#name") that belongs to it.  Objects outside the session that
         depend on those tables are invalidated, not dropped.
 
         A client sends its session ID in the X-Kinetica-Session HTTP header to
@@ -35848,12 +36709,42 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **return_record_ids** --
                   If *true* then return the internal record id along for each
@@ -36732,12 +37623,42 @@ class GPUdb(object):
                   <../../../../config/#config-main-external-files>`__.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **poll_interval** --
                   If *true*, the number of seconds between attempts to load
@@ -37639,12 +38560,42 @@ class GPUdb(object):
                   <../../../../config/#config-main-external-files>`__.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **poll_interval** --
                   If *true*, the number of seconds between attempts to load
@@ -38130,12 +39081,42 @@ class GPUdb(object):
                   The default value is 'abort'.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **ignore_existing_pk** --
                   Specifies the record collision error-suppression policy for
@@ -40035,7 +41016,7 @@ class GPUdb(object):
 
                 * **context** --
                   `Context(s)
-                  <../../../../sql-gpt/concepts/#sql-gpt-context>`__.
+                  <../../../../sql/sqlgpt/#data-annotation-contexts>`__.
 
                 * **credential** --
                   `Credential(s) <../../../../concepts/credentials/>`__.
@@ -40170,6 +41151,14 @@ class GPUdb(object):
                   * false
 
                   The default value is 'false'.
+
+                * **max_concurrency** --
+                  Maximum number of file operations run at once on each rank,
+                  divided among the rank's TOMs, each of which runs at least 4.
+                  The default is not to limit them beyond the database's own
+                  concurrency. Note that thread allocation may also be limited
+                  by resource group limits, or system load. The default value
+                  is '-1'.
 
                 * **restore_subscriptions** --
                   Behavior to apply when restoring datasource subscriptions on
@@ -43402,7 +44391,12 @@ class GPUdb(object):
                 List of number of uncommitted entries.
 
             settings (list of dicts of str to str)
-                List of table WAL settings.
+                List of table WAL settings. Each table's map also holds the key
+                *user_set*, which is *TRUE* if the table's settings were set
+                for that table, by :meth:`GPUdb.alter_wal` or by a WAL option
+                when the table was created, and *FALSE* if they follow
+                system-level :meth:`GPUdb.alter_wal` changes. A table that
+                saved WAL settings before this key existed reports *TRUE*.
 
             info (dict of str to str)
                 Additional information.
@@ -43929,12 +44923,44 @@ class GPUdb(object):
                   The default value is 'false'.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves an "insert collision" (see *update_on_existing_pk*)
+                  by comparing the given column of the record given in input
+                  parameter *records_to_insert* (or input parameter
+                  *records_to_insert_str*) against that of the existing record:
+                  the new record replaces the existing one only if its value
+                  for the column is higher; otherwise, it is discarded without
+                  error.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves an "insert collision" (see *update_on_existing_pk*)
+                  by comparing the given column of the record given in input
+                  parameter *records_to_insert* (or input parameter
+                  *records_to_insert_str*) against that of the existing record:
+                  the new record replaces the existing one only if its value
+                  for the column is lower; otherwise, it is discarded without
+                  error.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **ignore_existing_pk** --
                   Specifies the record collision error-suppression policy for
@@ -44333,6 +45359,14 @@ class GPUdb(object):
                   ID of the snapshot to verify. Set to '-1' to verify all
                   snapshots in the backup. Leave empty to verify only the most
                   recent snapshot. The default value is '-1'.
+
+                * **max_concurrency** --
+                  Maximum number of file operations run at once. The default is
+                  half of the database's internal backup threads, up to 16; a
+                  larger value is capped at the database's internal backup
+                  threads. Note that thread allocation may also be limited by
+                  resource group limits, or system load. The default value is
+                  '-1'.
 
                 The default value is an empty dict ( {} ).
 
@@ -50357,7 +51391,9 @@ class GPUdbTable( object ):
                   [DEPRECATED]  Please use *add_column_expression* instead.
 
                 * **rename_column** --
-                  When changing a column, specify new column name.
+                  When changing a column, specify new column name. The new name
+                  must differ from the column's current name and must not be
+                  the name of any existing column of the table.
 
                 * **validate_change_column** --
                   When changing a column, validate the change before applying
@@ -50532,12 +51568,14 @@ class GPUdbTable( object ):
                 the same table. Each request is a map that includes
                 'column_name', 'action' and the options specific for the
                 action. Note that the same options as in alter table requests
-                but in the same map as the column name and the action. For
-                example:
-                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column',
-                'type':'int','default_value':'1'}]. The user can provide a
-                single element (which will be automatically promoted to a list
-                internally) or a list.
+                but in the same map as the column name and the action. A column
+                added or renamed in the request cannot take the name of a
+                column the table already has, even one that another change in
+                the same request deletes or renames. For example:
+                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column',
+                'column_type':'int','column_default_value':'1'}]. The user can
+                provide a single element (which will be automatically promoted
+                to a list internally) or a list.
 
             options (dict of str to str)
                 Optional parameters.
@@ -50570,10 +51608,12 @@ class GPUdbTable( object ):
                 the same table. Each request is a map that includes
                 'column_name', 'action' and the options specific for the
                 action. Note that the same options as in alter table requests
-                but in the same map as the column name and the action. For
-                example:
-                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column',
-                'type':'int','default_value':'1'}].
+                but in the same map as the column name and the action. A column
+                added or renamed in the request cannot take the name of a
+                column the table already has, even one that another change in
+                the same request deletes or renames. For example:
+                [{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column',
+                'column_type':'int','column_default_value':'1'}].
 
             info (dict of str to str)
                 Additional information.
@@ -50742,12 +51782,42 @@ class GPUdbTable( object ):
                   The default value is 'false'.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is higher; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves a primary-key collision by comparing the given
+                  column of the record being inserted against that of the
+                  existing record: the new record replaces the existing one
+                  only if its value for the column is lower; otherwise, it is
+                  discarded without error and counted as neither inserted nor
+                  updated.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **truncate_strings** --
                   If set to *true*, it allows inserting longer strings into
@@ -53631,12 +54701,44 @@ class GPUdbTable( object ):
                   The default value is 'false'.
 
                 * **pk_conflict_predicate_higher** --
-                  The record with higher value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves an "insert collision" (see *update_on_existing_pk*)
+                  by comparing the given column of the record given in input
+                  parameter *records_to_insert* (or input parameter
+                  *records_to_insert_str*) against that of the existing record:
+                  the new record replaces the existing one only if its value
+                  for the column is higher; otherwise, it is discarded without
+                  error.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_lower*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **pk_conflict_predicate_lower** --
-                  The record with lower value for the column resolves the
-                  primary-key insert conflict. The default value is ''.
+                  Resolves an "insert collision" (see *update_on_existing_pk*)
+                  by comparing the given column of the record given in input
+                  parameter *records_to_insert* (or input parameter
+                  *records_to_insert_str*) against that of the existing record:
+                  the new record replaces the existing one only if its value
+                  for the column is lower; otherwise, it is discarded without
+                  error.  A null value in the new record never replaces an
+                  existing value, an existing null value is always replaced by
+                  a non-null one, and equal values keep the existing record.
+
+                  Setting this option enables the collision resolution by
+                  itself, without *update_on_existing_pk*, and takes precedence
+                  over *ignore_existing_pk*.  The given predicate column must
+                  be a numeric, date, time, datetime, or timestamp column of
+                  the table; it cannot be given together with
+                  *pk_conflict_predicate_higher*. If the specified table does
+                  not have a primary key, then this option has no effect. The
+                  default value is ''.
 
                 * **ignore_existing_pk** --
                   Specifies the record collision error-suppression policy for

@@ -40,6 +40,7 @@ except ImportError:
 
 import builtins
 import datetime
+import functools
 import json
 import logging
 import numbers
@@ -340,6 +341,74 @@ def _is_connection_failure( ex ):
     return ( isinstance( ex, (GPUdbConnectionException, GPUdbExitException) )
              or (isinstance( ex, GPUdbException ) and ex.had_connection_failure()) )
 # end _is_connection_failure
+
+
+def _cluster_answer( gpudb, snapshot ):
+    """What a cluster answered for multi-head operations, as a value to
+    compare:  the URL the connection is on, the rank addresses of the
+    snapshot (:class:`GPUdb.MultiHeadSnapshot`), and whether multi-head is
+    usable.  A snapshot is replaced by every probe, so its identity tells a
+    new probe from an old one; this tells whether the probe found anything
+    different.
+    """
+    if snapshot is None:
+        return ( str( gpudb.get_url() ), (), False )
+    return ( str( gpudb.get_url() ),
+             tuple( (None if (url is None) else str( url )) for url in snapshot.worker_rank_urls ),
+             bool( snapshot.multihead_available ) )
+# end _cluster_answer
+
+
+def _operation_of( multihead_object ):
+    """What an ingestor or a retriever keeps of the caller operation in
+    progress on the calling thread:  its ring trip (`trip`), and the
+    connection failure that kept the shard mapping from being read
+    (`routing_failure`).  Made on first use, for an object that was not
+    built by its constructor.
+    """
+    state = multihead_object.__dict__.get( "_operation" )
+    if state is None:
+        state = multihead_object.__dict__.setdefault( "_operation", threading.local() )
+    return state
+# end _operation_of
+
+
+def _ring_trip_of( multihead_object ):
+    """The ring trip of the caller operation in progress on the calling
+    thread (see :func:`_one_ring_trip`); one begun now, where a fail-over is
+    made outside any.
+    """
+    trip = getattr( _operation_of( multihead_object ), "trip", None )
+    return trip if (trip is not None) else multihead_object.gpudb._start_ring_trip()
+# end _ring_trip_of
+
+
+def _one_ring_trip( operation ):
+    """Makes a method of an ingestor or a retriever one operation--the
+    sending of a batch, a lookup or a page of one:  it starts a ring trip
+    (:class:`GPUdb._RingTrip`) on the connection, which every fail-over made
+    until the method returns is counted against, so that the operation tries
+    each cluster at most once.  The calls of the same method made on the
+    way--a batch routed afresh after a fail-over is queued and flushed again
+    from inside the flush that failed over--are part of it, and share its
+    trip:  were each to start its own, the fail-overs would be counted from
+    the last one, and never end.  The trip is the calling thread's own.
+    """
+    @functools.wraps( operation )
+    def within_one_trip( self, *args, **kwargs ):
+        state = _operation_of( self )
+        if getattr( state, "trip", None ) is not None:
+            return operation( self, *args, **kwargs )
+
+        state.trip = self.gpudb._start_ring_trip()
+        try:
+            return operation( self, *args, **kwargs )
+        finally:
+            state.trip = None
+    # end within_one_trip
+
+    return within_one_trip
+# end _one_ring_trip
 
 
 def _stops_on_first_error( options ):
@@ -2341,6 +2410,13 @@ class _WorkerQueue:
 
 class GPUdbIngestor:
 
+    # Whether the object went to the head node for the want of a shard
+    # mapping, and what the cluster answered when a caller-supplied worker
+    # list was supplied (_cluster_answer); both are set per object where
+    # they apply
+    _shard_map_fallback       = False
+    _supplied_worker_list_for = None
+
     # The default number of times insertions will be re-attempted
     # How many times a batch is resent to the same cluster after a connection
     # failure before failing over
@@ -2401,7 +2477,10 @@ class GPUdbIngestor:
                 (but the head node would be used for ingestion instead).  This
                 is due to GPUdb not supporting multi-head ingestion on
                 replicated tables.  None, the default, finds it out from the
-                table; the table must then exist.
+                table; the table must then exist.  The table is described
+                either way, to find out whether it has a primary key (see
+                :attr:`table_has_primary_key`); given this flag, an ingestor
+                is still made of a table that cannot be described.
             json_ingestion (bool)
                 Indicates whether the `GPUdbIngestor` instance is being used to
                 insert JSON records or not. Default has been set to `False`. To
@@ -2495,9 +2574,40 @@ class GPUdbIngestor:
         # found out where not given
         if check_permissions:
             self.__check_permissions( gpudb, table_name, self.options )
+
+        # The table as the server describes it, for whether it is replicated
+        # and whether it has a primary key.  A caller who says whether it is
+        # replicated does not need the table shown to go on; one who does not,
+        # does.
+        try:
+            table_info = self.__show_table( gpudb, table_name )
+        except GPUdbException as ex:
+            if is_table_replicated is None:
+                raise
+            table_info = None
+            self.__log_warn( "Could not find out whether table '{}' has a primary key, so a "
+                             "batch whose outcome is unknown will not be sent again: {}"
+                             "".format( table_name, str( ex ) ) )
         if is_table_replicated is None:
-            is_table_replicated = self.__is_replicated( gpudb, table_name )
+            is_table_replicated = self.__is_replicated( table_info )
         self.is_table_replicated  = is_table_replicated
+
+        # Whether the table itself has a primary key, which decides whether a
+        # batch may be sent again once its outcome is unknown.  The record
+        # type the caller gave does not:  it may claim a key the table lacks,
+        # and a second copy of the batch would then be stored beside the
+        # first; or lack the key the table has, and the batch would never be
+        # sent again.
+        #: Whether the table has a primary key, as the server describes it;
+        #: False where the table could not be described.  A batch is sent
+        #: again, after a failure that leaves the first copy's outcome
+        #: unknown, only where this is True.  `has_primary_key` is whether
+        #: the record type given to the ingestor has one.
+        self.table_has_primary_key = self.__has_primary_key( table_info )
+
+        # The ring trip of the operation in progress on each thread (see
+        # _one_ring_trip)
+        self._operation = threading.local()
 
         # Tell the server which columns the records being sent actually carry.
         # Any column of the target table that is missing from this list gets
@@ -2577,6 +2687,12 @@ class GPUdbIngestor:
         # caller-supplied one is not, which matters below.
         worker_list_was_supplied = (self.worker_list is not None)
 
+        # Whether this object went to the head node because no shard mapping
+        # could be read.  Kept apart from what the caller asked for:  it is a
+        # fact about the cluster the connection was on, and ends when a shard
+        # mapping is read again, on that cluster or a later one.
+        self._shard_map_fallback = False
+
         # If no worker URLs are provided, get them from the server
         if not self.worker_list:
             # If the table is replicated, then we use only the head node
@@ -2602,6 +2718,7 @@ class GPUdbIngestor:
         # a fact about the cluster the connection is on, found again at each
         # rebuild of the worker list
         self.use_head_node = ( self._head_node_requested
+                               or self._shard_map_fallback
                                or (not self.is_multihead_enabled) )
 
         # A multi-head worker list holds the worker ranks *only* -- rank 0 is
@@ -2618,6 +2735,18 @@ class GPUdbIngestor:
                               "caller-supplied worker list as head-node-only" )
             self.worker_list = GPUdbWorkerList( self.gpudb, use_head_node_only = True )
         # end if
+
+        # A worker list the caller supplied is the caller's:  it is left as
+        # it is by a rebuild that finds the cluster as it was when the list
+        # was supplied, and replaced by the connection's own once the
+        # connection is on another cluster, or the cluster's ranks or their
+        # addresses have changed, or multi-head can no longer be used there.
+        self._supplied_worker_list_for = (
+            _cluster_answer( self.gpudb,
+                             (getattr( self.worker_list, "multihead_snapshot", None )
+                              or self.last_multihead_snapshot) )
+            if (worker_list_was_supplied and (not self.use_head_node))
+            else None )
 
         # Create worker queues per worker URL
         for worker in self.worker_list.get_worker_urls():
@@ -2702,9 +2831,9 @@ class GPUdbIngestor:
 
 
     @staticmethod
-    def __is_replicated( gpudb, table_name ):
-        """Whether the table is replicated; raises a GPUdbException if the
-        table cannot be shown.  A request that fails is raised as it is; a
+    def __show_table( gpudb, table_name ):
+        """The table as /show/table describes it; raises a GPUdbException if
+        the table cannot be shown.  A request that fails is raised as it is; a
         reply that rejects the request is raised with the server's message,
         which says whether the table is missing, the user may not see it, or
         something else.
@@ -2715,8 +2844,37 @@ class GPUdbIngestor:
         if not response.is_ok():
             raise GPUdbException( "Table '{}' cannot be ingested into: {}"
                                   "".format( table_name, response.get_error_msg() ) )
-        return bool( response[ C._table_descriptions ] ) and \
-               (C._replicated in response[ C._table_descriptions ][0])
+        return response
+    # end __show_table
+
+
+    @staticmethod
+    def __is_replicated( table_info ):
+        """Whether the table is replicated, from its description
+        (:meth:`__show_table`).
+        """
+        return bool( table_info[ C._table_descriptions ] ) and \
+               (C._replicated in table_info[ C._table_descriptions ][0])
+    # end __is_replicated
+
+
+    @staticmethod
+    def __has_primary_key( table_info ):
+        """Whether the table has a primary key, from the column properties
+        its description (:meth:`__show_table`) lists; False where there is no
+        description to go by.
+        """
+        if table_info is None:
+            return False
+        try:
+            properties = table_info[ C._table_properties ]
+        except (KeyError, TypeError, AttributeError):
+            return False
+        if (not properties) or (not properties[0]):
+            return False
+        return any( (column_properties is not None) and (C._pk in column_properties)
+                    for column_properties in properties[0].values() )
+    # end __has_primary_key
     # end __is_replicated
 
 
@@ -2739,7 +2897,7 @@ class GPUdbIngestor:
     # end __is_defaults_supported
 
 
-    def __force_failover( self, curr_url, curr_count_cluster_switches ):
+    def __force_failover( self, curr_url, trip ):
         """Force a high-availability cluster failover.  The connection
         switches to the
         next usable cluster and probes it for multi-head on arrival (see
@@ -2751,14 +2909,14 @@ class GPUdbIngestor:
         Parameters:
             curr_url (str or :class:`GPUdb.URL`)
                 The head node URL of the currently active cluster.
-            curr_count_cluster_switches (int)
-                The number of times the GPUdb client has switched HA clusters so
-                far.
+            trip (:class:`GPUdb._RingTrip`)
+                The ring trip of the batch the failure belongs to, which
+                bounds the fail-overs made for it.
 
         Raises:
             GPUdbException if a successful failover could not be achieved.
         """
-        self.gpudb._GPUdb__switch_url( curr_url, curr_count_cluster_switches )
+        self.gpudb._GPUdb__switch_url( curr_url, trip )
         self.__curr_head_node_url = self.gpudb.get_url( stringified = False )
         self.num_cluster_switches = self.gpudb.get_num_cluster_switches()
     # end __force_failover
@@ -2771,6 +2929,21 @@ class GPUdbIngestor:
         """
         return str( self.__curr_head_node_url ) != str( self.gpudb.get_url( stringified = False ) )
     # end __is_on_another_cluster
+
+
+    def __worker_ranks_may_be_usable_again( self ):
+        """Whether this object sends records through the head node for want
+        of usable worker ranks -- not by the caller's request, and not for
+        want of a shard mapping -- and the connection has probed the cluster
+        again since the worker queues was built.  The verdict it was built on may
+        then have changed, so it is rebuilt first; without this an object
+        kept to the head node until the client changed cluster.
+        """
+        if ( (not self.use_head_node) or self._head_node_requested or self._shard_map_fallback ):
+            return False
+        current = self.gpudb._get_current_multihead_snapshot()
+        return (current is not None) and (current is not self.last_multihead_snapshot)
+    # end __worker_ranks_may_be_usable_again
 
 
     def __update_worker_queues( self, count_cluster_switches,
@@ -2799,6 +2972,9 @@ class GPUdbIngestor:
         # Whether the server reported a shard mapping change, which can move
         # rank addresses without moving the connection
         shard_mapping_changed = False
+        # The connection failure that kept the shard mapping from being read,
+        # for the operation in progress to report; None once it is read
+        _operation_of( self ).routing_failure = None
         try:
             # Get the sharding assignment ranks
             # The client's own read:  sent again after a failure that leaves its outcome unknown
@@ -2854,6 +3030,7 @@ class GPUdbIngestor:
                 # Could not update the worker queues because we can't connect
                 # to the database
                 self.__log_debug( "Had connection failure: {}".format( str(ex) ) )
+                _operation_of( self ).routing_failure = str( ex )
                 # TODO: ensure this bit is still needed
                 # # Check if the db client has failed over to a different HA
                 # # ring node
@@ -2875,6 +3052,10 @@ class GPUdbIngestor:
         self.num_cluster_switches      = self.gpudb.get_num_cluster_switches()
 
         if do_reconstruct_worker_queues:
+            # A shard mapping was read:  an object that had gone to the head
+            # node for the want of one routes by it again
+            if self.routing_table:
+                self._shard_map_fallback = False
             self.__reconstruct_worker_queues_and_requeue_records( shard_mapping_changed )
 
         self.__log_debug( "Returning true" )
@@ -2904,8 +3085,25 @@ class GPUdbIngestor:
         # failover.  Built from that very snapshot, so that the addresses and
         # the snapshot recorded below cannot come from different probes.
         snapshot = self.gpudb._acquire_multihead_snapshot( topology_may_have_moved )
-        new_worker_list = GPUdbWorkerList._from_snapshot( self.gpudb, snapshot,
-                                                          use_head_node_only = self._head_node_requested )
+
+        # The caller's own list stays while the cluster answers as it did
+        # when the list was supplied -- the same cluster, ranks and
+        # addresses, with multi-head usable -- unless the shard mapping
+        # could not be read and the head node is all there is to send to.
+        # A rank added, removed or moved ends it:  the shard mapping names
+        # ranks by their place in the cluster's own list.
+        if self._supplied_worker_list_for is not None:
+            if ( (not self._shard_map_fallback)
+                 and (self._supplied_worker_list_for == _cluster_answer( self.gpudb, snapshot )) ):
+                self.last_multihead_snapshot = snapshot
+                return False
+            # end if
+            self._supplied_worker_list_for = None
+        # end if
+
+        new_worker_list = GPUdbWorkerList._from_snapshot(
+                self.gpudb, snapshot,
+                use_head_node_only = (self._head_node_requested or self._shard_map_fallback) )
         self.__log_debug( "Current worker list: {}".format( str(self.worker_list) ) )
         self.__log_debug( "New worker list:     {}".format( str(new_worker_list) ) )
         if (new_worker_list == self.worker_list):
@@ -2950,6 +3148,7 @@ class GPUdbIngestor:
         old_worker_queues  = self.worker_queues
         self.is_multihead_enabled = self.worker_list.is_multihead_enabled()
         self.use_head_node = ( self._head_node_requested
+                               or self._shard_map_fallback
                                or (not self.is_multihead_enabled) )
         self.worker_queues = new_worker_queues
 
@@ -3473,7 +3672,7 @@ class GPUdbIngestor:
                     # still inside it.  With the flag already set, those records
                     # take the head-node branch above; set it afterwards and they
                     # would recurse straight back into this one.
-                    self._head_node_requested = True
+                    self._shard_map_fallback = True
                     self.use_head_node = True
                     self.__reconstruct_worker_queues_and_requeue_records()
                     # Post-condition, asserted rather than assumed.  The rebuild
@@ -3862,11 +4061,19 @@ class GPUdbIngestor:
     # end __reroute
 
 
+    @_one_ring_trip
     def __flush( self, queue, worker_url,
                  forced_flush = False,
                  record_encoding = "binary",
                  is_data_encoded = True ) -> Union[AttrDict, None, str]:
         """Internal method to flush--actually insert--the records to GPUdb.
+
+        The batch is the operation that makes one trip round the HA ring
+        (see :func:`_one_ring_trip`):  the trip begins when the batch is
+        first sent, and the flushes of its records routed afresh after a
+        fail-over, made from inside this call, share it.  The next batch of
+        the same insert or flush begins its own, so that a long ingest fails
+        over as often as its batches need.
 
         Parameters:
             queue (list)
@@ -3924,6 +4131,18 @@ class GPUdbIngestor:
                         return self.__reroute( queue, record_encoding, is_data_encoded, forced_flush )
                 # end if
 
+                # An object on the head node for want of usable worker ranks
+                # follows the cluster's later verdict:  a probe since these
+                # queues were built -- an arrival's, or one a shard-mapping
+                # change forced -- may have found the ranks answering.  Rebuilt
+                # on that before the batch goes, and the records routed to the
+                # ranks afresh.
+                if self.__worker_ranks_may_be_usable_again():
+                    self.__update_worker_queues( self.num_cluster_switches )
+                    if not self.use_head_node:
+                        return self.__reroute( queue, record_encoding, is_data_encoded, forced_flush )
+                # end if
+
                 # Save a snapshot of the state of the object pre-insertion attempt
                 insertion_attempt_timestamp = time.time()
                 curr_url = self.__curr_head_node_url
@@ -3934,9 +4153,10 @@ class GPUdbIngestor:
                 # the re-sends, and makes one after a failure that leaves the
                 # first copy's outcome unknown only where a second copy is
                 # harmless:  for a table with a primary key, in which the
-                # server skips the records the first copy stored.
+                # server skips the records the first copy stored.  The table's
+                # own key, not the one the caller's record type claims.
                 retries = _retry_rules.RequestRetries( self.__retry_count,
-                                                       repeatable = self.has_primary_key )
+                                                       repeatable = self.table_has_primary_key )
 
                 try:
                     self.__log_debug( "Sending {} records to {}"
@@ -4028,19 +4248,54 @@ class GPUdbIngestor:
                         raise InsertionException( "Insertion failed; ran out of retries: {}"
                                                   "".format( ex_str ), queue, url = worker_url )
 
+                    # The fail-over is counted against the batch's ring
+                    # trip, begun when the batch was first sent:  its records
+                    # routed afresh are flushed from inside this call, and
+                    # were their fail-overs counted from there, an ingest
+                    # facing a ring where every cluster fails the batch while
+                    # reporting itself running would go round it without end
+                    trip = _ring_trip_of( self )
+                    trip.met( "{} (sending to {}): {}".format( str( curr_url ), worker_url, ex_str ) )
+
                     self.__log_debug( "Connection failure ({}) after {} re-send(s), so failing "
                                       "over".format( ex_str, retries.resends ) )
                     try:
-                        self.__force_failover( curr_url, current_count_cluster_switches )
+                        self.__force_failover( curr_url, trip )
                     except GPUdbException as ex2:
-                        # Every cluster in the HA ring has been tried
-                        raise InsertionException( "{}; {}".format( ex_str, str( ex2 ) ),
+                        # The operation has tried every cluster; let the user
+                        # know, with the causes met on each in the order met,
+                        # and which records could not be inserted
+                        raise InsertionException( "{}.  Causes met on the clusters tried, the first "
+                                                  "first: {}".format( str( ex2 ), trip.causes_met() ),
                                                   queue, url = worker_url )
                     # end try
 
                     # Route the records to the new cluster's workers, where
                     # they get a fresh budget
-                    self.__update_worker_queues( current_count_cluster_switches )
+                    try:
+                        self.__update_worker_queues( current_count_cluster_switches )
+                        routing_failure = _operation_of( self ).routing_failure
+                    except GPUdbException as ex3:
+                        if not _is_connection_failure( ex3 ):
+                            raise
+                        routing_failure = str( ex3 )
+                    # end try
+
+                    # Without the shard mapping of the cluster failed over to
+                    # there are no queues of its own to route the records to,
+                    # and the ones held are the failed cluster's.  The read of
+                    # the mapping went round what was left of the ring, as a
+                    # request through the connection does, so every cluster
+                    # has been tried:  report, rather than send the batch back
+                    # to the cluster that failed it.
+                    if routing_failure is not None:
+                        trip.met( "reading the shard mapping after failing over: {}"
+                                  "".format( routing_failure ) )
+                        raise InsertionException( "Insertion failed; the records could not be routed "
+                                                  "on a cluster failed over to.  Causes met on the "
+                                                  "clusters tried, the first first: {}"
+                                                  "".format( trip.causes_met() ),
+                                                  queue, url = worker_url )
                     return self.__reroute( queue, record_encoding, is_data_encoded, forced_flush )
                 # end inner try
             # end while
@@ -4067,6 +4322,11 @@ class RecordRetriever:
     retrieval is not set up, then automatically retrieves records from the
     head node.
     """
+
+    # See the matching note in GPUdbIngestor
+    _shard_map_fallback       = False
+    _supplied_worker_list_for = None
+
 
     def __init__( self,
                   gpudb,
@@ -4137,6 +4397,10 @@ class RecordRetriever:
         # changed); unregistered, so that it goes when the instance does
         self.log = _ObjectLogger( "gpudb.RecordRetriever_instance_" + str( uuid.uuid4() ) )
 
+        # The ring trip of the operation in progress on each thread (see
+        # _one_ring_trip)
+        self._operation = threading.local()
+
         if (gpudb.logging_level):
             self.log.setLevel(gpudb.logging_level)
 
@@ -4182,6 +4446,12 @@ class RecordRetriever:
         # caller-supplied one is not, which matters below.
         worker_list_was_supplied = (self.worker_list is not None)
 
+        # Whether this object went to the head node because no shard mapping
+        # could be read.  Kept apart from what the caller asked for:  it is a
+        # fact about the cluster the connection was on, and ends when a shard
+        # mapping is read again, on that cluster or a later one.
+        self._shard_map_fallback = False
+
         # If no worker URLs are provided, get them from the server.  A
         # replicated table's lookups go to a worker rank too.
         if not self.worker_list:
@@ -4204,6 +4474,7 @@ class RecordRetriever:
         # What was asked for, kept apart from what was found; see the
         # matching note in GPUdbIngestor
         self.use_head_node = ( self._head_node_requested
+                               or self._shard_map_fallback
                                or (not self.is_multihead_enabled) )
 
         # A multi-head worker list holds the worker ranks *only* -- rank 0 is
@@ -4220,6 +4491,18 @@ class RecordRetriever:
                               "caller-supplied worker list as head-node-only" )
             self.worker_list = GPUdbWorkerList( self.gpudb, use_head_node_only = True )
         # end if
+
+        # A worker list the caller supplied is the caller's:  it is left as
+        # it is by a rebuild that finds the cluster as it was when the list
+        # was supplied, and replaced by the connection's own once the
+        # connection is on another cluster, or the cluster's ranks or their
+        # addresses have changed, or multi-head can no longer be used there.
+        self._supplied_worker_list_for = (
+            _cluster_answer( self.gpudb,
+                             (getattr( self.worker_list, "multihead_snapshot", None )
+                              or self.last_multihead_snapshot) )
+            if (worker_list_was_supplied and (not self.use_head_node))
+            else None )
 
         # Create worker queues per worker URL
         self.worker_queues = []
@@ -4354,7 +4637,7 @@ class RecordRetriever:
     # end __log_error
 
 
-    def __force_failover( self, old_url, curr_count_cluster_switches ):
+    def __force_failover( self, old_url, trip ):
         """Force a high-availability cluster failover.  The connection
         switches to the
         next usable cluster and probes it for multi-head on arrival (see
@@ -4366,9 +4649,9 @@ class RecordRetriever:
         Parameters:
             old_url (str or :class:`GPUdb.URL`)
                 The head node URL of the currently active cluster.
-            curr_count_cluster_switches (int)
-                The number of times the GPUdb client has switched HA clusters so
-                far.
+            trip (:class:`GPUdb._RingTrip`)
+                The ring trip of the lookup the failure belongs to, which
+                bounds the fail-overs made for it.
 
         Returns:
             Whether the head node URL changed.
@@ -4377,7 +4660,7 @@ class RecordRetriever:
             GPUdbException if a successful failover could not be achieved.
         """
         self.__log_debug( "Forced failover begin..." )
-        self.gpudb._GPUdb__switch_url( old_url, curr_count_cluster_switches )
+        self.gpudb._GPUdb__switch_url( old_url, trip )
         curr_url = self.gpudb.get_url( stringified = False )
         did_switch_url = (curr_url != old_url)
         self.__curr_head_node_url = curr_url
@@ -4395,6 +4678,21 @@ class RecordRetriever:
         """
         return str( self.__curr_head_node_url ) != str( self.gpudb.get_url( stringified = False ) )
     # end __is_on_another_cluster
+
+
+    def __worker_ranks_may_be_usable_again( self ):
+        """Whether this object looks records up through the head node for want
+        of usable worker ranks -- not by the caller's request, and not for
+        want of a shard mapping -- and the connection has probed the cluster
+        again since the worker list was built.  The verdict it was built on may
+        then have changed, so it is rebuilt first; without this an object
+        kept to the head node until the client changed cluster.
+        """
+        if ( (not self.use_head_node) or self._head_node_requested or self._shard_map_fallback ):
+            return False
+        current = self.gpudb._get_current_multihead_snapshot()
+        return (current is not None) and (current is not self.last_multihead_snapshot)
+    # end __worker_ranks_may_be_usable_again
 
 
     def __update_worker_queues( self, count_cluster_switches,
@@ -4425,6 +4723,9 @@ class RecordRetriever:
         # Whether the server reported a shard mapping change, which can move
         # rank addresses without moving the connection
         shard_mapping_changed = False
+        # The connection failure that kept the shard mapping from being read,
+        # for the operation in progress to report; None once it is read
+        _operation_of( self ).routing_failure = None
         try:
             # Get the sharding assignment ranks
             # The client's own read:  sent again after a failure that leaves its outcome unknown
@@ -4481,6 +4782,7 @@ class RecordRetriever:
                 # Could not update the worker queues because we can't connect
                 # to the database
                 self.__log_debug( "Had connection failure: {}".format( str(ex) ) )
+                _operation_of( self ).routing_failure = str( ex )
 
                 return False
             else: # unknown error no handled here
@@ -4495,6 +4797,10 @@ class RecordRetriever:
         self.num_cluster_switches = self.gpudb.get_num_cluster_switches()
 
         if do_reconstruct_worker_queues:
+            # A shard mapping was read:  an object that had gone to the head
+            # node for the want of one routes by it again
+            if self.routing_table:
+                self._shard_map_fallback = False
             self.__reconstruct_worker_queues( shard_mapping_changed )
 
         self.__log_debug( "Returning true" )
@@ -4523,8 +4829,25 @@ class RecordRetriever:
         # those of whichever cluster it is on now; see the matching note in
         # GPUdbIngestor.__reconstruct_worker_queues_and_requeue_records()
         snapshot = self.gpudb._acquire_multihead_snapshot( topology_may_have_moved )
-        new_worker_list = GPUdbWorkerList._from_snapshot( self.gpudb, snapshot,
-                                                          use_head_node_only = self._head_node_requested )
+
+        # The caller's own list stays while the cluster answers as it did
+        # when the list was supplied -- the same cluster, ranks and
+        # addresses, with multi-head usable -- unless the shard mapping
+        # could not be read and the head node is all there is to send to.
+        # A rank added, removed or moved ends it:  the shard mapping names
+        # ranks by their place in the cluster's own list.
+        if self._supplied_worker_list_for is not None:
+            if ( (not self._shard_map_fallback)
+                 and (self._supplied_worker_list_for == _cluster_answer( self.gpudb, snapshot )) ):
+                self.last_multihead_snapshot = snapshot
+                return False
+            # end if
+            self._supplied_worker_list_for = None
+        # end if
+
+        new_worker_list = GPUdbWorkerList._from_snapshot(
+                self.gpudb, snapshot,
+                use_head_node_only = (self._head_node_requested or self._shard_map_fallback) )
         self.__log_debug( "Current worker list: {}".format( self.worker_list ) )
         self.__log_debug( "New worker list:     {}".format( new_worker_list ) )
         if (new_worker_list == self.worker_list):
@@ -4561,6 +4884,7 @@ class RecordRetriever:
         # GPUdbIngestor.__reconstruct_worker_queues_and_requeue_records()
         self.is_multihead_enabled = self.worker_list.is_multihead_enabled()
         self.use_head_node = ( self._head_node_requested
+                               or self._shard_map_fallback
                                or (not self.is_multihead_enabled) )
         self.worker_queues = new_worker_queues
 
@@ -4585,6 +4909,7 @@ class RecordRetriever:
 
 
 
+    @_one_ring_trip
     def get_records_by_key( self, key_values = None, expression = "", options = None, offset = 0 ):
         """Fetches records by shard key, and/or by filter expression.
         Depending on what is given, it:
@@ -4631,6 +4956,7 @@ class RecordRetriever:
     # end get_records_by_key
 
 
+    @_one_ring_trip
     def get_columns_by_key( self, columns, key_values = None, expression = "", options = None, offset = 0 ):
         """Fetches the given columns of records by shard key, and/or by filter
         expression, from ``/get/records/bycolumn``; routed as
@@ -4703,6 +5029,9 @@ class RecordRetriever:
 
         :meth:`size` is the number of records the lookup matches, known once
         its first page has been read; asking for it reads that page.
+
+        A lookup whose first page could not be read has given no record, and
+        can be iterated again; one that failed on a later page cannot.
         """
 
         def __init__( self, retriever, key_values, expression, page_size, options ):
@@ -4767,11 +5096,12 @@ class RecordRetriever:
             """
             retriever = self.__retriever
             self.__routing = retriever._routing_identity()
-            sort_by = dict( retriever.options, **(self.__options or {}) ).get( "sort_by" )
+            sorted_lookup = RecordRetriever._asks_for_a_sort(
+                    dict( retriever.options, **(self.__options or {}) ) )
             replicated_worker_lookup = ( (not retriever.use_head_node)
                                          and retriever.is_table_replicated
                                          and (bool( self.__key_values ) or bool( self.__expression ))
-                                         and (not sort_by) )
+                                         and (not sorted_lookup) )
             if replicated_worker_lookup:
                 self.__worker = retriever._random_live_worker_url()
         # end __draw_worker
@@ -4807,6 +5137,11 @@ class RecordRetriever:
         def __iter__( self ):
             if self.__iterated:
                 raise GPUdbException( "A lookup is read once; make another for a second pass" )
+            # The pass begins with its first page in hand:  a lookup whose
+            # first page could not be read has given no record, and can be
+            # iterated again
+            if not self.__started:
+                self.__read_page()
             self.__iterated = True
             while True:
                 if self.__position < len( self.__page ):
@@ -4823,6 +5158,7 @@ class RecordRetriever:
     # end class Lookup
 
 
+    @_one_ring_trip
     def _lookup_page( self, key_values, expression, options, offset, limit, pinned_url ):
         """One page of a :class:`Lookup`: what :meth:`get_records_by_key`
         does, with the page's size and, for a lookup read page by page from a
@@ -4935,6 +5271,13 @@ class RecordRetriever:
         if self.__is_on_another_cluster():
             self.__update_worker_queues( self.num_cluster_switches )
 
+        # An object on the head node for want of usable worker ranks follows
+        # the cluster's later verdict:  a probe since the worker list was
+        # built may have found the ranks answering, so the list is rebuilt
+        # before the lookup goes
+        if self.__worker_ranks_may_be_usable_again():
+            self.__update_worker_queues( self.num_cluster_switches )
+
         # We may need the timestamp later
         retrieval_attempt_timestamp = time.time()
         curr_url = self.__curr_head_node_url
@@ -4945,7 +5288,7 @@ class RecordRetriever:
                 url = pinned_url
             else:
                 url = self.__lookup_url( key_values, keys_given, composite,
-                                         sorted_lookup = bool( request_options.get( "sort_by" ) ) )
+                                         sorted_lookup = self._asks_for_a_sort( request_options ) )
 
             if self.__is_log_level_trace_enabled():
                 self.__log_trace( "Retrieving key values {} with expression <{}> from {}"
@@ -4980,18 +5323,25 @@ class RecordRetriever:
                                   "connection failure: {}"
                                   "".format( str(ex) ) )
 
-                # We did encounter an HA failover trigger
+                # We did encounter an HA failover trigger.  The fail-over
+                # belongs to the caller's lookup, or page of one, and is
+                # counted against its ring trip:  the lookup is made again
+                # from inside this call, and were its fail-overs counted from
+                # there, a lookup facing a ring where every cluster fails it
+                # while reporting itself running would go round it without end
+                trip = _ring_trip_of( self )
+                trip.met( "{}: {}".format( str( curr_url ), str( ex ) ) )
                 try:
                     # Switch to a different cluster in the HA ring, if any
-                    self.__force_failover( curr_url, curr_count_cluster_switches )
+                    self.__force_failover( curr_url, trip )
                     did_failover_succeed = True
                 except GPUdbException as ex2:
-                    # We've now tried all the HA clusters and circled back;
-                    # propagate the error to the user, but only there
-                    # are no more retries left
-                    raise GPUdbException( "{orig}; {second}"
-                                          "".format( orig = str(ex),
-                                                     second = str(ex2) ),
+                    # The lookup has tried every cluster; let the user know,
+                    # with the causes met on each in the order met
+                    raise GPUdbException( "{second}.  Causes met on the clusters tried, the "
+                                          "first first: {causes}"
+                                          "".format( second = str(ex2),
+                                                     causes = trip.causes_met() ),
                                           had_connection_failure = True )
                 # end try
             else:
@@ -5006,9 +5356,31 @@ class RecordRetriever:
             # Update the worker queues since we've failed over to a
             # different cluster
             self.__log_debug( "Updating worker queues" )
-            updated_worker_queues = self.__update_worker_queues( curr_count_cluster_switches )
+            try:
+                updated_worker_queues = self.__update_worker_queues( curr_count_cluster_switches )
+                routing_failure = _operation_of( self ).routing_failure
+            except GPUdbException as ex3:
+                if not ( did_failover_succeed and _is_connection_failure( ex3 ) ):
+                    raise
+                updated_worker_queues = False
+                routing_failure = str( ex3 )
+            # end try
             self.__log_debug( "Did we update the worker queue? {}"
                               "".format( updated_worker_queues ) )
+
+            # Without the shard mapping of the cluster failed over to there is
+            # no worker list of its own to look the records up on, and the one
+            # held is the failed cluster's.  The read of the mapping went round
+            # what was left of the ring, as a request through the connection
+            # does, so every cluster has been tried:  report, rather than send
+            # the lookup back to the cluster that failed it.
+            if did_failover_succeed and (routing_failure is not None):
+                trip.met( "reading the shard mapping after failing over: {}"
+                          "".format( routing_failure ) )
+                raise GPUdbException( "The lookup could not be routed on a cluster failed over "
+                                      "to.  Causes met on the clusters tried, the first first: {}"
+                                      "".format( trip.causes_met() ),
+                                      had_connection_failure = True )
 
             retry = ( did_failover_succeed
                       or updated_worker_queues
@@ -5073,6 +5445,16 @@ class RecordRetriever:
     # end __refuse_to_go_on_from
 
 
+    @staticmethod
+    def _asks_for_a_sort( options ):
+        """Whether a lookup's options ask the server to sort its records:
+        a ``sort_by`` or an ``order_by`` that is not empty.  /get/records takes
+        the first and /get/records/bycolumn the second.
+        """
+        return bool( options.get( "sort_by" ) ) or bool( options.get( "order_by" ) )
+    # end _asks_for_a_sort
+
+
     def __lookup_url( self, key_values, keys_given, composite, sorted_lookup = False ):
         """The URL a lookup goes to: the head node, where multi-head I/O is off,
         or the lookup asks the server to sort its records (a worker rank does
@@ -5121,7 +5503,7 @@ class RecordRetriever:
                 # ORDER IS LOAD-BEARING: the rebuild reads use_head_node
                 # to decide which worker list to construct, so the flag must
                 # be set first.
-                self._head_node_requested = True
+                self._shard_map_fallback = True
                 self.use_head_node = True
                 self.__reconstruct_worker_queues()
                 # Post-condition, asserted rather than assumed: with the

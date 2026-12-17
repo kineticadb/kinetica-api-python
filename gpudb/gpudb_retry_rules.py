@@ -303,10 +303,14 @@ _TLS_FAILURES = (
 )
 
 
-def _causes( failure ):
+def _causes( failure, with_context = True ):
     """The failure and everything it was raised from or wraps, outermost
     first.  The HTTP library wraps a failure several deep, as an argument or a
     `reason` as often as a cause.
+
+    With `with_context` False, what a failure was merely raised during is
+    left out:  that reaches back to whatever the thread was handling at the
+    time, which can be the failure of an earlier request.
     """
     seen    = set()
     pending = [ failure ]
@@ -318,7 +322,8 @@ def _causes( failure ):
         yield cause
 
         pending.append( cause.__cause__ )
-        pending.append( cause.__context__ )
+        if with_context:
+            pending.append( cause.__context__ )
         pending.append( getattr( cause, "reason", None ) )
         pending.extend( arg for arg in cause.args if isinstance( arg, BaseException ) )
 # end _causes
@@ -357,6 +362,29 @@ def is_handshake_cut_off( failure ):
 # end is_handshake_cut_off
 
 
+def is_before_handshake_end( failure ):
+    """Whether the failure arose while a TLS handshake was under way, by
+    where it was raised:  nothing of the request is written before the
+    handshake ends.  The transport reports a connection dropped during the
+    handshake and one dropped after the request went out as the same error;
+    a request with a body keeps the record itself (see
+    gpudb_http.RequestBody), and one without has only this to go by.
+
+    Only what the failure wraps or was raised from is looked at, not what
+    it was raised during:  a caller that sends a request while handling the
+    failure of another has that earlier failure, and its handshake, in the
+    context of the new one.
+    """
+    for cause in _causes( failure, with_context = False ):
+        traceback = cause.__traceback__
+        while traceback is not None:
+            if traceback.tb_frame.f_code.co_name == "do_handshake":
+                return True
+            traceback = traceback.tb_next
+    return False
+# end is_before_handshake_end
+
+
 def is_connect_failure( failure ):
     """Whether the failure is a connection that could not be made:  refused,
     unreachable, its host not resolved, the connect timed out, or a TLS
@@ -391,7 +419,9 @@ def of_send_failure( failure, written_in_full ):
             Whether the whole request had been written to the connection when
             it failed.  If not, the server holds at most an incomplete request
             and cannot have acted on it.  None if that is not known, as for a
-            request without a body.
+            request without a body; such a request is then taken as not
+            written where the failure arose during the TLS handshake, which
+            comes before anything is written, and as written otherwise.
 
     Returns:
         A :class:`Resend`:  ALWAYS for a connection that could not be made or
@@ -401,6 +431,9 @@ def of_send_failure( failure, written_in_full ):
     """
     if not is_connection_failure( failure ):
         return Resend.NEVER
+
+    if (written_in_full is None) and is_before_handshake_end( failure ):
+        written_in_full = False
 
     if is_tls_failure( failure ):
         # A TLS failure that is not a certificate's is the server dropping

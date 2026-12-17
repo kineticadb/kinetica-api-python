@@ -53,12 +53,13 @@ CLUSTER_NAME        = "conf.cluster_name"
 ENABLE_MULTI_HEAD   = "conf.enable_worker_http_servers"
 ENABLE_HTTPD        = "conf.enable_httpd_proxy"
 NUM_HOSTS           = "conf.number_of_hosts"
+NUM_RANKS           = "conf.number_of_ranks"
 
-# The address an operator has published for a host's host manager: all or
-# none across hosts, and unique per host, so where it is set at all it is a
-# complete table; and the port the host managers listen on
-HM_PUBLIC_URL       = "conf.host{}_host_manager_public_url"
-HM_PORT             = "conf.hm_http_port"
+# Whether the cluster is in an HA ring, and the head node addresses of the
+# ring's clusters:  ';' between clusters, ',' between one cluster's addresses
+ENABLE_HA           = "conf.enable_ha"
+HA_RING_HEAD_NODES  = "conf.ha_ring_head_nodes_full"
+
 
 # Each rank's addresses: advertised (operator-configured, or the host's
 # interfaces), private (from the host's configured internal address), and the
@@ -107,63 +108,25 @@ def host_manager_path_for( path ):
 # end host_manager_path_for
 
 
-def published_host_manager_url( system_properties, head_node_url ):
-    """The host manager address the deployment publishes for the host
-    `head_node_url` names, or None where none is published for it.  Matched by
-    host rather than by index, since the property is indexed by host number
-    and what is held here is an address.  A malformed entry is passed over.
+def build_host_manager_url( head_node_url, is_httpd_enabled, host_manager_port ):
+    """The host manager address for the host a connection is addressed by,
+    assembled from the head node's own address:
+
+    1. with httpd enabled and a path in the address, the head node's address
+       -- its port too -- with gpudb-host-manager as the last path segment:
+       httpd proxies the host manager beside the ranks;
+    2. otherwise, the head node's protocol and host at the host manager port
+       the caller configured, with no path.
+
+    Nothing the server publishes for its host manager is read:  the address
+    follows the one the caller reaches the head node at.
     """
-    if (not system_properties) or (head_node_url is None):
-        return None
-
-    for host in range( _int_property( system_properties, NUM_HOSTS, 0 ) ):
-        value = str( system_properties.get( HM_PUBLIC_URL.format( host ) ) or "" ).strip()
-        if not value:
-            continue
-        try:
-            candidate = GPUdb.URL( value )
-        except Exception as ex:
-            _log.debug( "Ignoring malformed published host manager URL <{}>: {}".format( value, ex ) )
-            continue
-        if candidate.host == head_node_url.host:
-            return candidate
-    return None
-# end published_host_manager_url
-
-
-def published_host_manager_port( system_properties, fallback ):
-    """The host manager port the cluster reports, or `fallback`."""
-    return _int_property( system_properties or {}, HM_PORT, fallback )
-# end published_host_manager_port
-
-
-def build_host_manager_url( head_node_url, is_httpd_enabled, system_properties,
-                            host_manager_port, default_host_manager_port ):
-    """The host manager address for the host a connection is addressed by:
-
-    1. the address the deployment publishes for that host, where it does;
-    2. otherwise, with httpd enabled and a path in the address, the head
-       node's own address -- its port too -- with gpudb-host-manager as the
-       last path segment: httpd proxies the host manager beside the ranks;
-    3. otherwise, the head node's host at the host manager port, with no path:
-       the port the cluster reports (conf.hm_http_port), unless the caller set
-       one other than the default, which is theirs to keep.
-
-    Given no system properties, as for a cluster that was down when the
-    connection was made, httpd is told from the address having a path.
-    """
-    published = published_host_manager_url( system_properties, head_node_url )
-    if published is not None:
-        _log.debug( "Using the published host manager URL: {}".format( published ) )
-        return published
-
     if is_httpd_enabled and head_node_url.path:
         address = head_node_url.url[ : len( head_node_url.url ) - len( head_node_url.path ) ]
         return GPUdb.URL( address + host_manager_path_for( head_node_url.path ) )
 
-    port = ( published_host_manager_port( system_properties, host_manager_port )
-             if (host_manager_port == default_host_manager_port) else host_manager_port )
-    return GPUdb.URL( "{}://{}:{}".format( head_node_url.protocol.lower(), head_node_url.host, port ) )
+    return GPUdb.URL( "{}://{}:{}".format( head_node_url.protocol.lower(), head_node_url.host,
+                                           host_manager_port ) )
 # end build_host_manager_url
 
 
@@ -202,10 +165,14 @@ def _names_a_host( text ):
 # end _names_a_host
 
 
-def parse_usable_alternate_urls( alternate_list, what ):
+def parse_usable_alternate_urls( alternate_list, what, keep_omitted_port = False ):
     """The usable addresses in one comma-separated list of a rank's (or a
     cluster's) alternatives, in the order given.  An unusable one is skipped,
     not fatal, so that it cannot mask a good one after it.
+
+    With `keep_omitted_port`, an address that gives no port is reached at its
+    protocol's own port, not the database's:  for an address advertised
+    whole, as a rank's is, which a proxy in front of the rank may give so.
     """
     usable = []
     for text in alternate_list.split( "," ):
@@ -217,7 +184,7 @@ def parse_usable_alternate_urls( alternate_list, what ):
             continue
 
         try:
-            url = GPUdb.URL( text )
+            url = GPUdb.URL( text, keep_omitted_port = keep_omitted_port )
         except Exception as ex:
             _log.debug( "Skipping unusable {} <{}>: {}".format( what, text, ex ) )
             continue
@@ -282,6 +249,65 @@ def _is_local_interface_address( family, address ):
 # end _is_local_interface_address
 
 
+def _resolved_addresses( host ):
+    """The addresses a host name or address resolves to, as a set of
+    ipaddress objects; empty if it cannot be resolved.
+    """
+    if not host:
+        return set()
+
+    try:
+        infos = socket.getaddrinfo( host.strip( "[]" ), None )
+    except (OSError, UnicodeError) as ex:
+        _log.debug( "Could not resolve <{}>: {}".format( host, ex ) )
+        return set()
+
+    addresses = set()
+    for family, _, _, _, sockaddr in infos:
+        try:
+            addresses.add( ipaddress.ip_address( sockaddr[0].split( "%" )[0] ) )
+        except ValueError:
+            continue
+    return addresses
+# end _resolved_addresses
+
+
+def _ip_literal( host ):
+    """The host as an ipaddress object if it is an IP address written out,
+    else None.
+    """
+    try:
+        return ipaddress.ip_address( host.strip( "[]" ).split( "%" )[0] )
+    except ValueError:
+        return None
+# end _ip_literal
+
+
+def is_same_server_address( host, other_host ):
+    """Whether two host names or addresses name the same machine: whether
+    they are the same text, or one is an IP address written out and the other
+    a name that resolves to it.
+
+    Two different names are never taken for the same machine, even where
+    they resolve to one address: clusters behind a shared ingress, proxy or
+    load balancer are told apart by name alone.  False if a name cannot be
+    resolved.
+    """
+    if ( not host ) or ( not other_host ):
+        return False
+    if host.strip( "[]" ).lower() == other_host.strip( "[]" ).lower():
+        return True
+
+    ( ip, other_ip ) = ( _ip_literal( host ), _ip_literal( other_host ) )
+    if ( ip is None ) == ( other_ip is None ):
+        # Two names, or two different addresses
+        return ( ip is not None ) and ( ip == other_ip )
+    if ip is None:
+        return other_ip in _resolved_addresses( host )
+    return ip in _resolved_addresses( other_host )
+# end is_same_server_address
+
+
 def is_local_address( host ):
     """Whether a host name or address names this machine: whether any address
     it resolves to is loopback or sits on a local interface.  False if it
@@ -328,32 +354,6 @@ def _is_credible_address( url, server_is_local, locality_cache ):
         locality_cache[ url.host ] = local
     return not local
 # end _is_credible_address
-
-
-def rank_urls_if_all_credible( urls, server_is_local, what ):
-    """The rank addresses, or an empty list where any of them names this
-    machine and the server is elsewhere.
-
-    All or nothing: the list is rank-indexed (``None`` being a removed rank),
-    so dropping one entry would shift every rank above it and misroute sharded
-    records.  One incredible address withdraws the list, and multi-head with it.
-    """
-    if server_is_local or not urls:
-        return urls
-
-    locality_cache = {}
-    for url in urls:
-        if not _is_credible_address( url, server_is_local, locality_cache ):
-            # Not a warning: the worker probe re-derives the addresses, setting
-            # aside only the ones naming this machine, and warns if multi-head
-            # is then lost
-            _log.debug( "Not using the {}es advertised for this cluster: it advertises <{}> "
-                        "for a rank, which names this machine and so cannot name a server "
-                        "reached elsewhere; the list is rank-indexed, so the rest cannot be "
-                        "used without it".format( what, url ) )
-            return []
-    return urls
-# end rank_urls_if_all_credible
 
 
 def retain_credible_urls( urls, server_is_local, what ):
@@ -427,7 +427,7 @@ def build_enumerated_candidate_urls( ips_field, port_field, use_https ):
 # end build_enumerated_candidate_urls
 
 
-def order_rank_candidate_urls( advertised, private_urls, enumerated ):
+def order_rank_candidate_urls( advertised, private_urls, enumerated, enumerated_addresses = None ):
     """One rank's candidates, configured addresses ahead of discovered ones,
     without duplicates.
 
@@ -435,8 +435,19 @@ def order_rank_candidate_urls( advertised, private_urls, enumerated ):
     discovered (with no public address configured, the advertised list is the
     enumeration); otherwise it is configured.  So the order is: configured
     advertised, private, discovered advertised, enumerated.
+
+    `enumerated_addresses` are the interface addresses as the server lists
+    them.  They decide what is enumerated, not the addresses built from them:
+    one that could not be built into an address (an IPv6 literal, or any
+    where the rank's port is missing) is enumerated all the same.
     """
     enumerated_hosts = { url.host for url in enumerated }
+    for address in (enumerated_addresses or []):
+        address = address.strip()
+        if address:
+            enumerated_hosts.add( address )
+            # As the host of a parsed address has an IPv6 literal
+            enumerated_hosts.add( "[{}]".format( address.strip( "[]" ) ) )
 
     configured_advertised = [ url for url in advertised if url.host not in enumerated_hosts ]
     discovered_advertised = [ url for url in advertised if url.host in enumerated_hosts ]
@@ -452,22 +463,24 @@ def order_rank_candidate_urls( advertised, private_urls, enumerated ):
 # end order_rank_candidate_urls
 
 
-def extract_rank_candidate_urls( system_properties ):
-    """Each rank slot's candidate addresses, rank 0 (the head) first: ``None``
-    for a removed rank, so that indices stay rank numbers; an empty list for a
-    rank that advertised nothing usable.  Empty if multi-head is disabled or no
-    rank addresses are advertised.
+def _extract_rank_slots( system_properties ):
+    """Each rank slot's candidate addresses, and the live ranks that have
+    none: ``(candidates, without_address)``.  `candidates` is as
+    :func:`extract_rank_candidate_urls` describes it, except that a live rank
+    with no usable address is there with an empty list; `without_address`
+    holds ``(rank, advertised text)`` for each of those.
     """
     candidates = []
+    without_address = []
 
     if not get_is_multi_head_enabled( system_properties ):
         _log.debug( "Distributed I/O not enabled on server; skipping rank URL retrieval" )
-        return candidates
+        return candidates, without_address
 
     advertised_value = system_properties.get( SERVER_URLS )
     if not advertised_value:
         _log.debug( "No entry for <{}> in system properties".format( SERVER_URLS ) )
-        return candidates
+        return candidates, without_address
 
     advertised_fields = advertised_value.split( ";" )
     private_fields    = extract_rank_slot_fields( system_properties, SERVER_URLS_PRIVATE )
@@ -476,21 +489,82 @@ def extract_rank_candidate_urls( system_properties ):
 
     use_https = str( system_properties.get( USE_HTTPS, "" ) ).upper() == TRUE
 
-    for i, advertised_field in enumerate( advertised_fields ):
+    # The server's own count of its ranks bounds them, not the length of a
+    # list:  a rank the address list stops short of is a rank with no
+    # address, not a rank that is not there.  Addresses past the count are
+    # taken as they come.
+    number_of_ranks = _int_property( system_properties, NUM_RANKS, 0 )
+    number_of_slots = max( len( advertised_fields ), number_of_ranks )
+
+    for i in range( number_of_slots ):
+        if i >= len( advertised_fields ):
+            _log.debug( "<{}> gives {} rank(s) and <{}> has no entry for {}".format(
+                NUM_RANKS, number_of_ranks, SERVER_URLS, rank_label( i ) ) )
+            candidates.append( [] )
+            without_address.append( ( i, "" ) )
+            continue
+
+        advertised_field = advertised_fields[ i ]
+
         # A removed rank keeps its slot; the server empties all of its fields
         if not advertised_field:
             candidates.append( None )
             continue
 
-        advertised   = parse_usable_alternate_urls( advertised_field, "rank URL" )
+        ips_field    = get_rank_slot_field( ips_fields, i )
+        advertised   = parse_usable_alternate_urls( advertised_field, "rank URL",
+                                                    keep_omitted_port = True )
         private_urls = parse_usable_alternate_urls( get_rank_slot_field( private_fields, i ),
-                                                    "private rank URL" )
-        enumerated   = build_enumerated_candidate_urls( get_rank_slot_field( ips_fields, i ),
+                                                    "private rank URL", keep_omitted_port = True )
+        enumerated   = build_enumerated_candidate_urls( ips_field,
                                                         get_rank_slot_field( port_fields, i ),
                                                         use_https )
 
-        candidates.append( order_rank_candidate_urls( advertised, private_urls, enumerated ) )
+        ordered = order_rank_candidate_urls( advertised, private_urls, enumerated,
+                                             ips_field.split( "," ) )
+        candidates.append( ordered )
+        if not ordered:
+            without_address.append( ( i, advertised_field ) )
     # end for
+
+    return candidates, without_address
+# end _extract_rank_slots
+
+
+def describe_rank_without_address( system_properties ):
+    """What to say of a cluster one of whose live ranks has no address that
+    can be used, naming the rank and what it advertises; None where every
+    live rank has one.  Such a cluster has no multi-head operations (see
+    :func:`extract_rank_candidate_urls`).
+    """
+    _, without_address = _extract_rank_slots( system_properties )
+    if not without_address:
+        return None
+
+    described = [ ( "{} advertises no address that can be used (<{}>)".format( rank_label( rank ), text )
+                    if text else
+                    "{} has no entry in <{}>".format( rank_label( rank ), SERVER_URLS ) )
+                  for rank, text in without_address ]
+    return "; ".join( described )
+# end describe_rank_without_address
+
+
+def extract_rank_candidate_urls( system_properties ):
+    """Each rank slot's candidate addresses, rank 0 (the head) first: ``None``
+    for a removed rank, so that indices stay rank numbers.  Empty if multi-head
+    is disabled or no rank addresses are advertised.
+
+    Empty, too, where a live rank has no address that can be used at all:
+    multi-head operations need every live rank, so the cluster has none.  The
+    rank is not failed for, which would cost the connection, and not left as
+    a removed rank, which would fail every record that belongs on it.
+    :func:`describe_rank_without_address` names such a rank.
+    """
+    candidates, without_address = _extract_rank_slots( system_properties )
+    if without_address:
+        _log.debug( "No rank addresses taken from the system properties: {}".format(
+            describe_rank_without_address( system_properties ) ) )
+        return []
 
     return candidates
 # end extract_rank_candidate_urls
@@ -547,6 +621,148 @@ def extract_rank_urls( system_properties, hostname_regex ):
     """
     return select_rank_urls( extract_rank_candidate_urls( system_properties ), hostname_regex )
 # end extract_rank_urls
+
+
+# ---------------------------------------------------------------------------
+# The HA ring's head nodes, and the hosts a cluster is known by
+# ---------------------------------------------------------------------------
+
+def get_ha_ring_head_node_candidates( system_properties, hostname_regex, shared = None ):
+    """Every head node address advertised for each peer of the HA ring that
+    the hostname regex retains, in the order to try them:  those naming a
+    single host first, then those naming a host that appears under more than
+    one peer.  A peer whose first address does not answer is tried at the
+    next, not recorded as down on the strength of one address.
+
+    An address that names no host or cannot be parsed is skipped, with a
+    warning, and so is a peer advertised at no usable address at all:  the
+    rest of the ring is still read.
+
+    Returns:
+        One non-empty list of :class:`GPUdb.URL` per peer, in the ring's
+        order; empty where no ring is set up.  A set given as `shared`
+        receives the hosts advertised under more than one peer, the
+        addresses that the regex rejects counted:  what several clusters
+        are advertised at names none of them, whatever the regex keeps.
+
+    Raises:
+        GPUdbHostnameRegexFailureException  if a peer had usable addresses
+            and the regex rejected all of them
+    """
+    peers = []
+    advertised = []
+
+    if str( system_properties.get( ENABLE_HA, "" ) ).lower() != "true":
+        return peers
+
+    ring_list = system_properties.get( HA_RING_HEAD_NODES )
+    if not ring_list:
+        return peers
+
+    for entry in ring_list.split( ";" ):
+        # Nothing between two separators, or after the last, is no cluster
+        if not entry.strip():
+            continue
+
+        usable = []
+        for text in entry.split( "," ):
+            if not text.strip():
+                continue
+
+            # Neither this machine nor a reason to stop reading the ring
+            url = None
+            if not _names_a_host( text.strip() ):
+                problem = "it names no host"
+            else:
+                try:
+                    url = GPUdb.URL( text )
+                except Exception as ex:
+                    problem = GPUdbException.stringify_exception( ex )
+
+            if url is None:
+                _log.warning( "Skipping the HA ring head node address '{}' of the entry '{}': {}"
+                              "".format( text, entry, problem ) )
+                continue
+
+            usable.append( url )
+        # end for
+
+        if not usable:
+            _log.warning( "Skipping the HA ring entry '{}', which gives no usable head node address; "
+                          "the other clusters of the ring are still discovered".format( entry ) )
+            continue
+
+        advertised.append( usable )
+        retained = filter_urls_by_hostname_regex( usable, hostname_regex, "head node URL" )
+
+        # Every address reaching the filter was usable, so the regex is why
+        if not retained:
+            raise GPUdbHostnameRegexFailureException(
+                "No matching IP/hostname found for cluster with head node URLs {} "
+                "(given hostname regex {})".format(
+                    entry, getattr( hostname_regex, "pattern", hostname_regex ) ) )
+
+        peers.append( retained )
+    # end for
+
+    shared_hosts = hosts_shared_by_ring_peers( advertised )
+    if shared is not None:
+        shared.update( shared_hosts )
+    return [ order_urls_by_unique_hosts_first( peer, shared_hosts ) for peer in peers ]
+# end get_ha_ring_head_node_candidates
+
+
+def hosts_shared_by_ring_peers( peers ):
+    """The hosts the ring list advertises under more than one peer, which
+    identify none of them:  a container bridge gateway that is the same on
+    every machine, say.  A record carries such a host, but recognizing a
+    peer by it would make every later peer look like one already known.
+    """
+    return get_non_identifying_hosts( peers, list( range( len( peers ) ) ) )
+# end hosts_shared_by_ring_peers
+
+
+def advertised_hosts( system_properties, server_is_local = True, with_worker_ranks = False ):
+    """Every host advertised for a cluster, before any regex or reachability
+    choice:  each usable host in every host's public URL list, and the host
+    of every candidate of the head rank.  A cluster's record carries them
+    all, so that a ring naming the cluster by any of them -- its second
+    public address, or a head rank address that a regex or a probe passed
+    over -- resolves to the record already made, not to a second record,
+    down.
+
+    A rank address naming this machine is left out where the server is
+    elsewhere:  it names whatever listens here, not that cluster.
+
+    With `with_worker_ranks`, the hosts of the worker ranks' candidates are
+    added:  for a record made without the rank addresses, which would
+    otherwise bring the hosts of the ranks to it.
+
+    Returns:
+        The hosts, without the protocol, each once, in the order advertised;
+        possibly empty.  Nothing here raises, since the record is built from
+        the properties that could be read.
+    """
+    hosts = []
+
+    for i in range( _int_property( system_properties, NUM_HOSTS, 0 ) ):
+        for entry in str( system_properties.get( "conf.host{}_public_urls".format( i ), "" ) ).split( "," ):
+            host = GPUdb.ClusterAddressInfo._bare_host_name( entry )
+            if host:
+                hosts.append( host )
+    # end for
+
+    try:
+        candidates, _ = _extract_rank_slots( system_properties )
+        for rank_candidates in candidates[ : (None if with_worker_ranks else 1) ]:
+            if rank_candidates:
+                hosts.extend( url.host for url in
+                              retain_credible_urls( rank_candidates, server_is_local, "rank address" ) )
+    except Exception as ex:
+        _log.debug( "No head rank candidates to record as advertised hosts: {}".format( ex ) )
+
+    return list( dict.fromkeys( hosts ) )
+# end advertised_hosts
 
 
 # ---------------------------------------------------------------------------
@@ -754,19 +970,24 @@ def get_running_rank_url( candidates, is_running, answered_by_address = None, wh
 
 
 def probe_rank_candidate_urls( candidate_urls, rank_host, head_node_url, is_running,
-                               reference_signature = None, properties_at = None ):
+                               reference_signature = None, properties_at = None,
+                               unreachable = None ):
     """Probe each worker rank's candidates for one that answers.
 
     Once an address answers for a rank, the other ranks on its host try that
     host's address first (every rank binds on every one of its host's
     interfaces), unless the address names more than one host.  The head node's
-    own address is the head rank's host's address to begin with.
+    own address is the head rank's host's address to begin with, where it is
+    one of the addresses advertised for a rank on that host; an address that
+    none of them advertises (a proxy's, or an alias) is no address of the
+    host's, and the first address that answers there is taken instead.
 
     Returns:
         (worker_urls, all_reachable): a worker address per rank slot after the
         head's, so entry i is rank i + 1, ``None`` for a removed rank and the
         first candidate for a rank that answered on none; and whether every
-        live rank answered.
+        live rank answered.  A list given as `unreachable` receives
+        ``(rank, addresses tried)`` for each rank that answered on none.
     """
     answered_by_address = {}
     different_cluster_by_address = {}
@@ -776,7 +997,13 @@ def probe_rank_candidate_urls( candidate_urls, rank_host, head_node_url, is_runn
 
     if ( rank_host and (rank_host[0] >= 0) and (head_node_url is not None)
          and (head_node_url.host not in non_identifying) ):
-        preferred_host_by_host[ rank_host[0] ] = head_node_url.host
+        advertised_for_head_host = set(
+            url.host
+            for rank, rank_candidates in enumerate( candidate_urls )
+            if rank_candidates and (rank < len( rank_host )) and (rank_host[ rank ] == rank_host[0])
+            for url in rank_candidates )
+        if head_node_url.host in advertised_for_head_host:
+            preferred_host_by_host[ rank_host[0] ] = head_node_url.host
 
     selected = []
     all_reachable = True
@@ -805,6 +1032,8 @@ def probe_rank_candidate_urls( candidate_urls, rank_host, head_node_url, is_runn
                 rank_label( rank ), [ str( url ) for url in candidates ] ) )
             selected.append( candidates[0] if candidates else None )
             all_reachable = False
+            if unreachable is not None:
+                unreachable.append( ( rank, [ str( url ) for url in candidates ] ) )
             continue
 
         selected.append( answered )
@@ -820,6 +1049,17 @@ def probe_rank_candidate_urls( candidate_urls, rank_host, head_node_url, is_runn
 
     return selected, all_reachable
 # end probe_rank_candidate_urls
+
+
+def describe_unreachable_ranks( unreachable ):
+    """Names each rank that answered on none of its addresses, with the
+    addresses tried, for a message.
+    """
+    return "; ".join( "{} answered on none of {}".format(
+                          rank_label( rank ),
+                          ", ".join( "<{}>".format( address ) for address in addresses ) or "its addresses" )
+                      for rank, addresses in unreachable )
+# end describe_unreachable_ranks
 
 
 def resolve_reachable_head_node_url( system_properties, selected, server_is_local,
@@ -859,8 +1099,51 @@ def resolve_reachable_head_node_url( system_properties, selected, server_is_loca
 # end resolve_reachable_head_node_url
 
 
+def check_head_rank_address( system_properties, head_node_url, hostname_regex,
+                             is_running, properties_at ):
+    """Whether the cluster's head rank answers at an address the server gives
+    for it:  the check made first in every probe of a cluster's ranks.  Every
+    rank's addresses come from the same network as the head rank's, so where
+    none of the head rank's answers, none of the ranks' is tried.
+
+    `head_node_url` is the address the cluster is used through, by which its
+    properties were read.  Where it is one of the addresses given for the
+    head rank, that has answered already and nothing is asked.
+
+    Returns:
+        (answers, addresses): whether the head rank answers at an address
+        the server gives for it, and those addresses, for a message; with no
+        address given for it at all there is nothing to check, and the
+        answer is True with no addresses.
+
+    Raises:
+        GPUdbException, GPUdbHostnameRegexFailureException  as
+            :func:`retain_matching_rank_candidate_urls`
+    """
+    retained = retain_matching_rank_candidate_urls(
+        extract_rank_candidate_urls( system_properties ), hostname_regex )
+    if (not retained) or (not retained[0]):
+        return True, []
+
+    advertised = list( retained[0] )
+    if head_node_url in advertised:
+        return True, advertised
+
+    server_is_local = (head_node_url is not None) and is_local_address( head_node_url.host )
+    credible = retain_credible_urls( advertised, server_is_local, "head rank candidate" )
+    if not credible:
+        # Every one names this machine, and the server is elsewhere
+        return False, advertised
+
+    answered = resolve_reachable_head_node_url(
+        system_properties, credible[0], server_is_local, hostname_regex,
+        is_running, properties_at )
+    return (answered is not None), advertised
+# end check_head_rank_address
+
+
 def resolve_worker_rank_urls( system_properties, hostname_regex, head_node_url,
-                              is_running, properties_at ):
+                              is_running, properties_at, unreachable = None ):
     """The worker rank addresses a client can use, probed: each rank's
     candidates, kept by the hostname regex, tried in order.
 
@@ -871,7 +1154,9 @@ def resolve_worker_rank_urls( system_properties, hostname_regex, head_node_url,
     Returns:
         (worker_urls, available): one address per worker rank slot, ``None``
         for a removed rank; and whether multi-head can be used, which needs
-        every live rank to have answered.
+        every live rank to have answered.  A list given as `unreachable`
+        receives ``(rank, addresses tried)`` for each rank that answered on
+        none of its addresses.
 
     Raises:
         GPUdbException, GPUdbHostnameRegexFailureException  as
@@ -891,7 +1176,8 @@ def resolve_worker_rank_urls( system_properties, hostname_regex, head_node_url,
     reference = cluster_identity_signature( system_properties ) if server_is_local else None
 
     worker_urls, all_reachable = probe_rank_candidate_urls(
-        retained, rank_host, head_node_url, is_running, reference, properties_at )
+        retained, rank_host, head_node_url, is_running, reference, properties_at,
+        unreachable )
 
     return worker_urls, (all_reachable and bool( worker_urls ))
 # end resolve_worker_rank_urls

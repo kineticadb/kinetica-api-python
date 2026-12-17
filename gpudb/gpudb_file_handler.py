@@ -1138,9 +1138,10 @@ class GPUdbFileHandler(object):
         * a KIFS file, saved in `local_dir` under its own name;
         * a KIFS directory, whose files are saved in `local_dir` under their
           paths in it, subdirectories created as needed;
-        * a wildcard pattern (e.g. "mydir/*.csv"; * and ? as KIFS takes them,
-          * matching across subdirectories too), whose files are saved under
-          their paths from the pattern's last directory without wildcards.
+        * a wildcard pattern (e.g. ``"mydir/*.csv"``; ``*`` and ``?`` as KIFS
+          takes them, ``*`` matching across subdirectories too), whose files
+          are saved under their paths from the pattern's last directory
+          without wildcards.
 
         Every file is downloaded once, and the rest are downloaded when one
         fails; then every failure is reported.  Files up to the split size

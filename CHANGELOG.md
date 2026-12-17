@@ -3,6 +3,175 @@
 ## Version 7.2
 
 
+### Version 7.2.3.17 - 2026-12-17
+
+#### Added
+-   `GPUdbRecordColumn.column_subtype`:  the property that refines a column's
+    specific data type (`boolean`, `int8`, etc.) without its arguments;
+    `column_type` still returns the base type.
+-   `GPUdbRecordColumn` can be a dictionary key or a set member.
+-   `GPUdbIngestor.table_has_primary_key`:  whether the table has a primary
+    key, as the server describes it.
+
+#### Changed
+-   `GPUdbIngestor` decides whether a failed batch may be sent again from the
+    table's own primary key, not from the record type given.  It describes the
+    table when it is made; if that fails, no batch is sent again.
+-   `GPUdbIngestor` and `RecordRetriever` try each cluster of the HA ring at
+    most once per batch, lookup or page; they could fail over without end.
+-   An operation that has tried every cluster reports each cluster's cause,
+    preceded by its URL; it used to report the last cluster's alone.
+-   A batch or a lookup is not sent back to the cluster that failed it when the
+    next cluster cannot give its shard mapping; it is reported as failed.
+-   Two columns, or two record types, with the same properties given in a
+    different order are now considered equal.
+-   `GPUdbRecordColumn.column_properties` and
+    `GPUdbRecordType.column_properties` are now returned sorted.
+-   `GPUdb.ClusterAddressInfo.host_names` now holds each hostname or IP
+    address alone (`"10.0.0.1"`), without the protocol that used to precede
+    it (`"http://10.0.0.1"`).  **Code that parses the protocol out of these
+    strings must be changed.**  A name set with a protocol is accepted and
+    stored without it, a name is kept once, and the list given is copied, not
+    added to.
+-   A user-given URL at which the database is running, but whose system
+    properties cannot be read, is now kept in the HA ring, as one at which
+    the database is not running already was; the client can fail over to it.
+-   A connection whose starting cluster is down or draining, and whose
+    every other running cluster cannot have its system properties read, is
+    refused with `GPUdbHAUnavailableException`.
+-   `GPUdb.ClusterAddressInfo.does_cluster_contain_node()` names the host
+    names it compared, and the one that matched, in its debug log lines.
+-   `GPUdb.ClusterAddressInfo.worker_rank_urls` is indexed by rank:  the entry
+    of a removed rank is `None`, where the rank used to be left out.  **Code
+    that walks the list must skip the `None` entries.**  The setter accepts and
+    keeps `None`.
+-   A cluster's worker rank addresses are now (re)established each time the
+    client connects or fails over to that cluster, not at discovery.
+    `GPUdb.ClusterAddressInfo.worker_rank_urls` of a cluster not yet visited is
+    empty.
+-   A cluster discovered through another is recorded at the address the HA ring
+    names it by, as are its `head_rank_url` and `host_manager_url`; it was
+    recorded at the first address it advertises for its head node.
+-   A head node that answers at none of its advertised addresses is detected on
+    arrival, not during discovery; the cluster is still used through the URL
+    that works.
+-   A warning is logged on each arrival at a cluster that offers multi-head
+    operations the client cannot use:  its head node or a rank answers at no
+    advertised address, or a rank has no address.  It names the addresses tried.
+    A cluster with multi-head off at the server is not warned of.
+-   A cluster with all of its worker ranks removed is used through its head
+    node; a worker list made for it holds the head node's URL.
+-   The documentation of `GPUdb.Options.hostname_regex` states how the pattern
+    is matched:  against the host alone, anchored at the start only, so a
+    pattern naming one address needs a trailing `$`.
+-   `GPUdbRecordColumn` accepts the properties `array` and `vector` with no
+    argument:  `array_type` is then `None` and `vector_dimension` is -1.  The
+    constructor used to raise a bare `ValueError`.
+-   `gpudb_address_resolution.rank_urls_if_all_credible()` is removed; nothing
+    used it.
+-   The host manager URL is now derived from the head node's URL; the server's
+    `conf.hostN_host_manager_public_url` and `conf.hm_http_port` parameters
+    are no longer used.  **A host manager on another port needs
+    `host_manager_port` set; one published at another host or path is no
+    longer reached.**
+-   `GPUdb.Options.hostname_regex` now applies to server-advertised addresses
+    only.  If none match, the cluster will be head-node-only through the
+    user-given URL.
+-   `GPUdb.disable_auto_discovery` reports only what the user set.  A discovery
+    that fails with the default `initial_connection_attempt_timeout` no longer
+    turns it on:  the connection is made through the URLs as given, and
+    multi-head operations are used where a cluster allows.  The warning
+    "Disabling auto-discovery & multi-head operations for this connection" is
+    replaced by one beginning "Discovery of the cluster(s) at user given URLs".
+-   A worker list supplied to a `GPUdbIngestor` or `RecordRetriever` is now
+    kept until the connection moves to another cluster.
+
+#### Deprecated
+-   `GPUdbRecordColumn.all_numeric_array_types()`; it returns the same list
+    whatever column it is called on.
+-   `GPUdb.Options.cluster_reconnect_count`; no effect.
+
+#### Fixed
+-   A `GPUdbIngestor` or `RecordRetriever` in degraded mode now returns to its
+    worker ranks if a later check finds them live, on that cluster or on one
+    failed over to.
+-   The fail-back poller re-polling immediately when a poll errored out.
+-   The check of the primary cluster sends the client's custom HTTP headers;
+    without them, a client whose requests need a header never failed back.
+-   A cluster advertised at several addresses is tried at each one the hostname
+    regex accepts before it is recorded as down; only the first was tried.
+-   An address advertised for several clusters, such as the gateway of a
+    container bridge, is tried last and never identifies a cluster.
+-   A cluster is listed once in the HA ring whichever of its addresses names it;
+    it could be added a second time, as down.
+    `GPUdb.ClusterAddressInfo.host_names` holds every host the cluster
+    advertises.
+-   Multi-head is now disabled if a usable address for any worker rank can't
+    be determined, or fewer rank addresses than `conf.number_of_ranks` are
+    advertised, instead of failing the connection to the cluster entirely.
+-   An HA ring address with no host, such as `http://:9191`, or one that cannot
+    be parsed, is skipped with a warning; it joined the ring as this machine, or
+    ended the discovery.
+-   `Options.hostname_regex` is matched against the host alone of each address
+    in `conf.hostN_public_urls`, not the port and path, so a pattern ending with
+    `$` can match.  A host that advertises no name is not a failure.
+-   A rank address advertised with neither a port nor a path, such as
+    `http://host`, is used at port 80, not 9191.  A user-given URL without a
+    port still gets 9191.
+-   The warning that a rank cannot be reached names each such rank and the
+    addresses tried.
+-   A rank's address on one of its host's interfaces is always tried after its
+    private address; an IPv6 address, or a rank with no listed port, was tried
+    first.
+-   A cluster that cannot be made out from its system properties no longer ends
+    the discovery of the others or turns auto-discovery off; it stays in the HA
+    ring by the URL that reached it, with a warning.
+-   Auto-discovery failure with an initial connection attempt time-out set
+    returning the wrong error.
+-   The initial connection attempt time-out parameter marks the time of the
+    final discovery retry; no back-off wait period will exceed it and retry.
+-   A request with no body (`get_records_json()`, `wms()`,
+    `get_server_debug_information()`) whose TLS handshake the server closed or
+    reset is sent again and then failed over; it was sent once.
+-   `ping()` reports a TLS handshake that the server closed as a connection
+    failure, not a certificate problem, so that it fails over.
+-   `RecordRetriever` sends a lookup with a non-empty `order_by` to the head
+    node, as it does one with `sort_by`; a worker rank refused it or returned
+    the records unsorted.
+-   A `RecordRetriever.lookup()` whose first page could not be read can be
+    iterated again; it raised "A lookup is read once".
+-   A cluster given by one address (an IP address, say) at which the database
+    was not running, and which its HA ring peers advertise by another (its
+    host name), was listed twice in the HA ring.  It is now listed once,
+    where one of the two is an IP address that the other's name resolves to:
+    at the advertised address if the database answers there, else at the
+    address given.
+-   The fail-back poller keeping the client alive if the client was dropped
+    without calling `close()`.
+-   One failed discovery, with the default `initial_connection_attempt_timeout`,
+    no longer costs multi-head operations for the life of the connection.
+-   A connection whose discovery failed at connect will no longer stay on a
+    cluster in draining status when auto-discovery and fail-over are both
+    enabled.
+-   A fail-over that finds no other cluster usable checks the worker ranks of
+    the cluster it returns to; rank addresses from an earlier visit were used.
+-   A `GPUdbIngestor` or `RecordRetriever` that fell back to the head node
+    because no shard mapping could be read routes by the shard mapping again
+    once one is read; it stayed on the head node for its life.
+-   A fail-over to a cluster goes to the address the HA ring names it by, not to
+    an unreachable address it advertises for its head node; it ended in "Circled
+    back to original URL" with the cluster running.
+-   Multi-head can no longer be turned on for a cluster whose advertised head
+    address was unreachable, but whose worker ranks were later found to be
+    live.
+-   For a client connected through a proxy or an alias, the first address that
+    answers for one rank on the head node's host is tried first for the others;
+    each rank's unreachable addresses were tried at every check.
+
+#### Notes
+-   Check CHANGELOG-FUNCTIONS.md for endpoint related changes
+
+
 ### Version 7.2.3.16 - 2026-12-01
 
 #### Added

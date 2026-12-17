@@ -1,5 +1,12 @@
 # Kinetica REST API Changelog
 
+## Version 7.2.3.27
+#### Added
+-   Added new ``window`` choice to the ``flags`` of the ``/show/functions`` response, for functions that can be used as window functions
+-   Added new ``window_order_by`` choice to the ``flags`` of the ``/show/functions`` response, for window functions that require an ORDER BY
+-   Added new ``window_frame`` choice to the ``flags`` of the ``/show/functions`` response, for window functions that take a ROWS or RANGE frame
+-   Added new ``time_unit`` choice to the ``flags`` of the ``/show/functions`` response, for functions whose first parameter is a time unit
+
 ## Version 7.2.3.25
 #### Added
 -   Added new ``never_null`` choice to the ``flags`` of the ``/show/functions`` response, for functions that never return NULL
